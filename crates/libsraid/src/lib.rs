@@ -167,6 +167,210 @@ impl LibSRaid {
         Ok(())
     }
 
+    /// Returns the whole-file BLAKE3 hash recorded in the database for a file
+    /// (i.e., its pre-store hash).
+    pub fn stored_file_hash(&mut self, destination: &Path) -> Result<String> {
+        let path_components: Vec<&str> = destination
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+
+        let tx = self.conn.transaction()?;
+        let fs_id = db::get_file_id_with_tx(&tx, &path_components)
+            .with_context(|| format!("Failed to look up file {:?}", destination))?
+            .ok_or_else(|| anyhow::anyhow!("File {:?} not found in pool", destination))?;
+
+        let hash: String = tx.query_row(
+            "SELECT pf.hash FROM fs f JOIN physical_files pf ON pf.id = f.file_id WHERE f.id = ?1",
+            (fs_id,),
+            |row| row.get(0),
+        )?;
+
+        drop(tx);
+        Ok(hash)
+    }
+
+    /// Returns the IDs of the superblocks assigned to a file, in file order.
+    pub fn file_superblocks(&mut self, destination: &Path) -> Result<Vec<u64>> {
+        let path_components: Vec<&str> = destination
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+
+        let tx = self.conn.transaction()?;
+        let fs_id = db::get_file_id_with_tx(&tx, &path_components)
+            .with_context(|| format!("Failed to look up file {:?}", destination))?
+            .ok_or_else(|| anyhow::anyhow!("File {:?} not found in pool", destination))?;
+
+        let ids: Vec<u64> = {
+            let mut stmt = tx.prepare(
+                "SELECT s.id FROM fs f JOIN superblocks s ON s.physical_file_id = f.file_id \
+                 WHERE f.id = ?1 ORDER BY s.file_order",
+            )?;
+            stmt.query_map((fs_id,), |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Reads a file back from the pool.
+    ///
+    /// Implements the read procedure from the design document: every subblock is
+    /// validated against its stored hash; if exactly one subblock of a vertical
+    /// supersubblock (VSSB) fails validation, it is reconstructed as the XOR of
+    /// the remaining data subblocks and the parity subblock. If two or more
+    /// subblocks fail, an error is returned. After all superblocks have been
+    /// read, the whole-file hash is validated against the database record; a
+    /// mismatch indicates a synchronization error between the database and the
+    /// disk contents (the database takes priority over the disks).
+    pub fn read_file(&mut self, destination: &Path) -> Result<Vec<u8>> {
+        let path_components: Vec<&str> = destination
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+
+        // Look up the file in the database and gather its superblocks.
+        let (file_size, stored_hash, superblock_ids): (u64, String, Vec<u64>) = {
+            let tx = self.conn.transaction()?;
+
+            let fs_id = db::get_file_id_with_tx(&tx, &path_components)
+                .with_context(|| format!("Failed to look up file {:?}", destination))?
+                .ok_or_else(|| anyhow::anyhow!("File {:?} not found in pool", destination))?;
+
+            let (size, hash): (i64, String) = tx.query_row(
+                "SELECT pf.size, pf.hash FROM fs f JOIN physical_files pf ON pf.id = f.file_id \
+                 WHERE f.id = ?1",
+                (fs_id,),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+
+            let ids: Vec<u64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT s.id FROM fs f JOIN superblocks s ON s.physical_file_id = f.file_id \
+                     WHERE f.id = ?1 ORDER BY s.file_order",
+                )?;
+                stmt.query_map((fs_id,), |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            tx.commit()?;
+
+            (size as u64, hash, ids)
+        };
+
+        // Open the disks and geometry.
+        let geom = db::get_geometry(&self.db_path)?;
+        let mut disk_files = db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)?;
+
+        // Read and validate every superblock of the file.
+        let mut out: Vec<u8> = Vec::with_capacity(file_size as usize);
+        for (i, &superblock_id) in superblock_ids.iter().enumerate() {
+            let start = (i as u64) * geom.superblock_size();
+            if start >= file_size {
+                break;
+            }
+            let end = std::cmp::min(start + geom.superblock_size(), file_size);
+            let needed = (end - start) as usize;
+
+            // Read the entire physical block from every disk.
+            let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(geom.num_disks);
+            for disk_file in &mut disk_files {
+                let offset = superblock_id * BLOCK_SIZE;
+                let mut block_data = vec![0u8; BLOCK_SIZE as usize];
+                disk_file
+                    .read(offset, &mut block_data)
+                    .with_context(|| format!("Failed to read superblock {} from a disk", superblock_id))?;
+                blocks.push(block_data);
+            }
+
+            // The logical stream is laid out horizontally: logical subblock `g`
+            // (0..num_data_disks*128) lives on data disk `g / 128` at local index
+            // `g % 128`. Each vertical supersubblock (VSSB) at a given local index
+            // holds one subblock from every data disk plus the parity member, which
+            // is the XOR of all the data members. Iterate in logical order and, for
+            // each slot, either read it directly or reconstruct it from the rest of
+            // its VSSB (design doc, read procedure 1.2).
+            // Assemble this superblock's logical stream into a local buffer.
+            let mut sb_out: Vec<u8> = Vec::with_capacity(needed);
+
+            let num_data_disks = geom.num_disks - 1;
+            for g in 0..(num_data_disks * SUBBLOCKS_PER_BLOCK) {
+                let primary_disk = g / SUBBLOCKS_PER_BLOCK;
+                let local_idx = g % SUBBLOCKS_PER_BLOCK;
+
+                // Check a member's subblock against its stored hash. A stored hash of
+                // all zeros means the disk is blank (never written), e.g. a freshly
+                // created replacement vdisk; such members are not trusted either way.
+                let member_ok = |d: usize| -> bool {
+                    let data_off = local_idx * SUBBLOCK_SIZE as usize;
+                    let hash_off = DATA_SIZE as usize + local_idx * HASH_BYTES;
+                    let stored: [u8; 32] = blocks[d][hash_off..hash_off + HASH_BYTES].try_into().unwrap();
+                    if stored == [0u8; 32] {
+                        return false; // blank member
+                    }
+                    let data: &[u8] = &blocks[d][data_off..data_off + SUBBLOCK_SIZE as usize];
+                    blake3::hash(data).as_bytes() == stored.as_slice()
+                };
+
+                if member_ok(primary_disk) {
+                    // The slot's home disk is intact; no further work needed. (Other
+                    // members of this VSSB, if damaged, are handled in their own slots.)
+                    let off = local_idx * SUBBLOCK_SIZE as usize;
+                    sb_out.extend_from_slice(&blocks[primary_disk][off..off + SUBBLOCK_SIZE as usize]);
+                    continue;
+                }
+
+                // The slot's home disk is corrupted or blank. It can be reconstructed
+                // only if every other data member and the parity member are intact.
+                let mut others_ok = true;
+                for d in 0..geom.num_disks {
+                    if d != primary_disk && !member_ok(d) {
+                        others_ok = false;
+                        break;
+                    }
+                }
+
+                if !others_ok {
+                    return Err(anyhow::anyhow!(
+                        "Unrecoverable corruption in superblock {} (logical subblock {}): \
+                         more than one member of the vertical supersubblock is damaged",
+                        superblock_id, g
+                    ));
+                }
+
+                // Reconstruct: XOR of all other members (parity included).
+                let mut corrected = vec![0u8; SUBBLOCK_SIZE as usize];
+                for d in 0..geom.num_disks {
+                    if d == primary_disk { continue; }
+                    let off = local_idx * SUBBLOCK_SIZE as usize;
+                    for j in 0..corrected.len() {
+                        corrected[j] ^= blocks[d][off + j];
+                    }
+                }
+                sb_out.extend_from_slice(&corrected);
+            }
+
+            // Append only the portion of this superblock that belongs to the file.
+            out.extend_from_slice(&sb_out[..needed]);
+        }
+
+        // Validate the whole-file hash against the database record.
+        let computed_hash = hex::encode(blake3::hash(&out).as_bytes());
+        if computed_hash != stored_hash {
+            return Err(anyhow::anyhow!(
+                "Whole-file hash mismatch for {:?}: expected {}, got {} \
+                 (database and disk contents are out of sync)",
+                destination,
+                stored_hash,
+                computed_hash
+            ));
+        }
+
+        Ok(out)
+    }
+
     /// Scrubs the pool and verifies data integrity
     pub fn scrub(&mut self, dry_run: bool) -> Result<ScrubResult> {
         let start_time = Instant::now();
@@ -205,7 +409,6 @@ impl LibSRaid {
 
         // Process each physical file
         for (physical_file_id, _file_size, _stored_hash) in &physical_files {
-            let _file_repairable: u64 = 0;
             let mut file_damaged = false;
 
             // Read superblock assignments
@@ -281,45 +484,35 @@ impl LibSRaid {
                         // More than one disk has mismatched hash - unrepairable
                         file_damaged = true;
                     } else if mismatched_indices.len() == 1 {
-                        // One disk has mismatched hash - check parity for repair
-                        let parity_disk = geom.num_disks - 1;
+                        // Exactly one subblock is corrupted (either a data disk or the
+                        // parity disk). Reconstruct it as the XOR of all other members:
+                        // for a damaged data disk that includes the valid parity, and for
+                        // damaged parity it is simply the XOR of the valid data disks.
+                        let damaged_disk = mismatched_indices[0];
 
-                        // Check parity hash
-                        let parity_hash = blake3::hash(&vssb_subblocks[parity_disk]);
-                        if parity_hash.as_bytes() != vssb_hashes[parity_disk].as_slice() {
-                            // Parity is also corrupted - unrepairable
-                            file_damaged = true;
-                        } else if !dry_run {
-                            // Can repair using parity
-                            let damaged_disk = mismatched_indices[0];
-
-                            // Calculate correct data using parity
-                            let mut corrected = [0u8; SUBBLOCK_SIZE as usize];
-                            for (disk, data) in
-                                vssb_subblocks.iter().enumerate().take(geom.num_disks)
-                            {
-                                if disk != damaged_disk && disk != parity_disk {
-                                    for j in 0..SUBBLOCK_SIZE as usize {
-                                        corrected[j] ^= data[j];
-                                    }
+                        let mut corrected = [0u8; SUBBLOCK_SIZE as usize];
+                        for (disk, data) in vssb_subblocks.iter().enumerate() {
+                            if disk != damaged_disk {
+                                for j in 0..SUBBLOCK_SIZE as usize {
+                                    corrected[j] ^= data[j];
                                 }
                             }
+                        }
 
-                            // Write corrected data to disk
-                            let corrected_data = &corrected[..];
-                            let seek_pos = (superblock_offset as usize
-                                + subblock_idx * SUBBLOCK_SIZE as usize)
-                                as u64;
+                        repairable_or_repaired_blocks += 1;
+
+                        if !dry_run {
+                            // Write the reconstructed subblock back to disk. The stored
+                            // hash was computed for this exact content, so it matches again.
+                            let seek_pos = superblock_offset + (subblock_idx as u64) * SUBBLOCK_SIZE;
                             disk_files[damaged_disk]
-                                .write(seek_pos, corrected_data)
+                                .write(seek_pos, &corrected)
                                 .with_context(|| {
                                     format!(
                                         "Failed to write corrected data to disk {}",
                                         damaged_disk
                                     )
                                 })?;
-
-                            repairable_or_repaired_blocks += 1;
                         }
                     }
                 }

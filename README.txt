@@ -10,3 +10,13 @@ of the motivation and use case.
 I'm additionally using this project to test AI coding tools. Although the code
 will mostly be written by LLMs, I will not be committing any code without
 reviewing it.
+
+Building on Linux requires the libudev development library (used to query real
+block devices for their hardware serial and sector size). Install it with your
+system package manager:
+
+  Debian / Ubuntu:   sudo apt-get install pkg-config libudev-dev
+  Fedora / RHEL:     sudo dnf install libudev-devel
+  Arch:              sudo pacman -S libudev
+
+On other platforms (e.g. Windows) no extra system dependencies are needed.

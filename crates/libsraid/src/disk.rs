@@ -21,13 +21,13 @@ pub fn write_superblock(
         ));
     }
 
-    // Calculate logical superblock size using PoolGeometry
+    // Calculate logical superblock size using PoolGeometry. Pad the tail with
+    // zeros so that the logical stream is exactly the original bytes followed by
+    // zero padding; this keeps the read path (which takes the first `needed`
+    // bytes of each superblock) consistent with what was written.
     let logical_superblock_size = geom.superblock_size() as usize;
 
     if data.len() < logical_superblock_size {
-        while data.len() < logical_superblock_size {
-            data.extend_from_slice(&data.as_slice().to_vec());
-        }
         data.resize(logical_superblock_size, 0);
     }
 
@@ -75,12 +75,15 @@ pub fn write_superblock(
         disk.push(hash_subblock);
     }
 
-    // Write each disk's data to its corresponding file
-    let block_offset = superblock_id * BLOCK_SIZE;
+    // Write each disk's data to its corresponding file: the 128 data subblocks
+    // followed by the hash subblock, consecutively within that disk's block.
+    let base_offset = superblock_id * BLOCK_SIZE;
 
     for (disk_idx, disk_data) in disk_data.iter().enumerate() {
+        let mut offset = base_offset;
         for subblock_data in disk_data.iter() {
-            disk_files[disk_idx].write(block_offset, &subblock_data)?;
+            disk_files[disk_idx].write(offset, &subblock_data)?;
+            offset += subblock_data.len() as u64;
         }
     }
 

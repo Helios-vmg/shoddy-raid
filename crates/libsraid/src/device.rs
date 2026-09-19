@@ -13,11 +13,15 @@ pub trait Device {
 }
 
 pub fn open_device(path: &Path) -> Result<Box<dyn Device>> {
-    Ok(if vdisk::VDisk::is_vdisk(path)? {
-        Box::new(vdisk::VDisk::open(path)?)
-    } else {
-        Box::new(BlockDevice::open(path)?)
-    })
+    // Try to open as a vdisk first; fall back to a plain block device. We rely
+    // on VDisk::open (which validates the magic number and version) rather than
+    // is_vdisk, because is_vdisk also checks that the file size matches the
+    // header's allocated-block count, which can be stale if the vdisk was
+    // created but never had its changes committed.
+    match vdisk::VDisk::open(path) {
+        Ok(v) => Ok(Box::new(v)),
+        Err(_) => Ok(Box::new(BlockDevice::open(path)?)),
+    }
 }
 
 pub struct BlockDevice {

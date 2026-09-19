@@ -12,7 +12,9 @@ const BLOCK_SIZE: usize = 1 << 20; // 1 MiB
 const BLOCK_SIZE64: u64 = BLOCK_SIZE as u64;
 const HEADER_SIZE: usize = 4096;
 const HEADER_SIZE64: u64 = HEADER_SIZE as u64;
-const ALLOCATED_BLOCKS_OFFSET: usize = 16;
+// Offset of `allocated_block_count` within the header, matching the field order
+// in VDiskHeader::to_bytes: magic(4) + version(4) + serial(32) + block_count(8).
+const ALLOCATED_BLOCKS_OFFSET: usize = 4 + size_of::<u32>() + SERIAL_SIZE + size_of::<u64>();
 
 /// A virtual disk that stores data in a file
 pub struct VDisk {
