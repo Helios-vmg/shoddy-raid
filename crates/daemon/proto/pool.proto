@@ -1,0 +1,167 @@
+syntax = "proto3";
+
+package shoddyraid;
+
+// PoolService exposes operations on an *existing* pool.
+// The daemon works on an existing pool only (open, not create).
+service PoolService {
+  // Display information about a pool.
+  rpc Info (InfoRequest) returns (InfoResult);
+
+  // Read a file back from the pool. Server-streaming: streams 1 MiB max
+  // contiguous data chunks, followed by a final status message.
+  rpc ReadFile (ReadFileRequest) returns (stream ReadFileChunk);
+
+  // Add a file to the pool.
+  rpc AddFile (AddFileRequest) returns (AddFileResponse);
+
+  // Add a directory to the pool.
+  rpc AddDirectory (AddDirectoryRequest) returns (AddDirectoryResponse);
+
+  // Delete a file from the pool.
+  rpc DeleteFile (DeleteFileRequest) returns (DeleteFileResponse);
+
+  // Scrub the pool and verify data integrity.
+  rpc Scrub (ScrubRequest) returns (ScrubResult);
+
+  // Selective scrub: integrity check on a selection of files.
+  // NOT IMPLEMENTED yet — handler returns "not implemented" error.
+  rpc SelectiveScrub (SelectiveScrubRequest) returns (ScrubResult);
+
+  // Query file metadata: stored hash, superblock IDs, file size.
+  rpc FileMetadata (FileMetadataRequest) returns (FileMetadataResponse);
+
+  // Lightweight metadata-only read query: status fields, no data delivery.
+  rpc ReadFileStatus (ReadFileStatusRequest) returns (ReadFileStatusResponse);
+}
+
+// --- Request / Response message types ---
+
+message InfoRequest {
+  // Empty — the daemon holds the pool handle internally.
+}
+
+message DiskInfo {
+  string path = 1;
+  uint64 size = 2;
+  uint64 block_size = 3;
+  optional string serial = 4;
+}
+
+message InfoResult {
+  uint64 total_disks = 1;
+  uint64 smallest_disk_raw_bytes = 2;
+  uint64 raw_pool_bytes = 3;
+  uint64 usable_pool_bytes = 4;
+  double efficiency = 5;
+  uint64 total_superblocks = 6;
+  uint64 raw_block_size = 7;
+  uint64 raw_superblock_size = 8;
+  uint64 logical_superblock_size = 9;
+  repeated DiskInfo disks = 10;
+}
+
+message ReadFileRequest {
+  // Path components where the file is stored in the pool filesystem.
+  repeated string path_components = 1;
+}
+
+message ReadFileChunk {
+  // A contiguous chunk of recovered data bytes. Maximum 1 MiB per chunk.
+  bytes data = 1;
+  // Whether this is the final chunk (carries the status fields).
+  bool final = 2;
+  // Status fields, only present on the final chunk.
+  repeated uint64 unrecoverable_superblocks = 3;
+  bool whole_file_hash_match = 4;
+  bool aborted_and_deleted = 5;
+}
+
+message AddFileRequest {
+  // Path to the local source file to add.
+  string source_path = 1;
+  // Name to store the file as in the pool filesystem (path components).
+  repeated string path_components = 2;
+  // Overwrite existing file.
+  bool force = 3;
+  // Per-file all-or-nothing configuration: the user declares they just
+  // want the whole file or none of it. Default 0 (graceful degradation).
+  int64 all_or_nothing = 4;
+}
+
+message AddFileResponse {
+  // True if the file was replaced, false if it was added.
+  bool replaced = 1;
+}
+
+message AddDirectoryRequest {
+  // Path to the local directory to add.
+  string source_path = 1;
+  // Name to store the directory as in the pool filesystem (path components).
+  repeated string path_components = 2;
+  // Overwrite existing files.
+  bool force = 3;
+  // Per-file all-or-nothing configuration declared at add time.
+  int64 all_or_nothing = 4;
+}
+
+message AddDirectoryResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+message DeleteFileRequest {
+  // Path components where the file is stored in the pool filesystem.
+  repeated string path_components = 1;
+}
+
+message DeleteFileResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+message ScrubRequest {
+  // Whether to perform a dry run (no repairs written to disk).
+  bool dry_run = 1;
+}
+
+message ScrubResult {
+  uint64 repairable_or_repaired_files = 1;
+  uint64 repairable_or_repaired_blocks = 2;
+  repeated string damaged_files = 3;
+  uint64 raw_bytes_read = 4;
+  double elapsed_seconds = 5;
+}
+
+message SelectiveScrubRequest {
+  // Selection of files to integrity-check (path components).
+  repeated string path_components = 1;
+}
+
+message FileMetadataRequest {
+  // Path components where the file is stored in the pool filesystem.
+  repeated string path_components = 1;
+}
+
+message FileMetadataResponse {
+  // The whole-file BLAKE3 hash recorded in the database (pre-store hash).
+  string stored_hash = 1;
+  // IDs of the superblocks assigned to the file, in file order.
+  repeated uint64 superblock_ids = 2;
+  // File size in bytes.
+  uint64 file_size = 3;
+}
+
+message ReadFileStatusRequest {
+  // Path components where the file is stored in the pool filesystem.
+  repeated string path_components = 1;
+}
+
+message ReadFileStatusResponse {
+  // Whether the whole-file hash of the recovered data matches the DB record.
+  bool whole_file_hash_match = 1;
+  // IDs of the superblocks that contain at least one unrecoverable VSSB.
+  repeated uint64 unrecoverable_superblocks = 2;
+  // Whether the read was aborted early (all_or_nothing config set).
+  bool aborted_and_deleted = 3;
+  // File size in bytes (from DB record).
+  uint64 file_size = 4;
+}

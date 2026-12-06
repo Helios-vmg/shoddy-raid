@@ -3,5 +3,7 @@ members = [
     "crates/shoddy-raid",
     "crates/vdisk",
     "crates/libsraid",
+    "crates/daemon",
+    "crates/certgen",
 ]
 resolver = "2"

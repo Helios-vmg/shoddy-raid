@@ -97,6 +97,12 @@ enum Commands {
         #[arg(short, long)]
         size: String,
     },
+    /// Run the daemon: constantly listening gRPC server on an existing pool
+    Daemon {
+        /// Path to the JSON daemon config file
+        #[arg(short, long)]
+        config: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -320,6 +326,19 @@ fn main() -> Result<()> {
                 );
             }
             println!("====================================================");
+        }
+        Commands::Daemon { config } => {
+            println!("Starting daemon mode:");
+            println!("  Config: {:?}", config);
+
+            let daemon_config = daemon::config::DaemonConfig::load(&config)
+                .with_context(|| format!("Failed to load daemon config {:?}", config))?;
+
+            // The run function builds the TLS config internally from the
+            // daemon config's TLS settings (cert/key paths or generation params).
+            tokio::runtime::Runtime::new()?
+                .block_on(daemon::run(daemon_config))
+                .with_context(|| format!("Failed to run daemon"))?;
         }
     }
 

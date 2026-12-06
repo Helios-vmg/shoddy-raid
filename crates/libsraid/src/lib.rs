@@ -1,4 +1,4 @@
-mod db;
+pub mod db;
 mod device;
 mod disk;
 mod file_ops;
@@ -83,6 +83,13 @@ pub struct LibSRaid {
 }
 
 impl LibSRaid {
+    /// Returns a mutable reference to the database connection.
+    /// Used by higher-level interfaces (e.g. the daemon) to perform DB queries
+    /// directly (get_file_id_with_tx, delete_file_with_tx, etc.).
+    pub fn conn(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Creates a new pool with the given database path and disk paths
     pub fn create(db_path: &Path, disk_paths: &[PathBuf]) -> Result<Self> {
         if disk_paths.is_empty() {

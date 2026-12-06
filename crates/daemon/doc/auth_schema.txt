@@ -1,0 +1,21 @@
+create table users(
+	id integer primary key autoincrement,
+	username text not null unique,
+	password_hash text not null,
+	permissions_bitmask integer not null default 0
+);
+
+create table groups(
+	id integer primary key autoincrement,
+	name text not null unique,
+	permissions_bitmask integer not null default 0
+);
+
+create table user_groups(
+	user_id integer not null,
+	group_id integer not null,
+	primary key (user_id, group_id)
+);
+
+create index user_groups_by_user_id on user_groups (user_id);
+create index user_groups_by_group_id on user_groups (group_id);

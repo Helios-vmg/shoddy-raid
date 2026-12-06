@@ -1,0 +1,113 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// The daemon configuration, parsed from a JSON config file.
+/// Specifies: endpoint (TCP address), pool DB path, auth DB path,
+/// TLS cert/key paths or generation parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    /// TCP endpoint address the daemon listens on (e.g. "0.0.0.0:9000").
+    pub endpoint: String,
+
+    /// Path to the SQLite pool database (existing pool, open not create).
+    pub pool_db_path: PathBuf,
+
+    /// Path to the SQLite auth database (independent DB).
+    pub auth_db_path: PathBuf,
+
+    /// TLS configuration: cert and key paths, or generation parameters.
+    /// If None, the daemon runs without TLS (plaintext).
+    pub tls_config: Option<TlsConfig>,
+}
+
+/// TLS configuration for the daemon's gRPC transport.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsConfig {
+    /// Path to the TLS certificate file (PEM format).
+    pub cert_path: Option<PathBuf>,
+
+    /// Path to the TLS private key file (PEM format).
+    pub key_path: Option<PathBuf>,
+
+    /// Certificate generation parameters: if cert/key paths are not provided,
+    /// the daemon generates self-signed certificates using these parameters.
+    pub cert_gen_params: Option<CertGenParams>,
+}
+
+/// Parameters for self-signed certificate generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertGenParams {
+    /// Subject common name for the certificate.
+    pub subject_name: String,
+
+    /// Validity duration in days.
+    pub validity_days: u32,
+
+    /// Optional path to write the generated certificate (PEM) to, so that
+    /// clients can trust it (e.g. use it as a CA root). If None, the cert is
+    /// only held in memory.
+    pub cert_out_path: Option<PathBuf>,
+}
+
+impl DaemonConfig {
+    /// Loads the daemon configuration from a JSON config file.
+    pub fn load(config_path: &std::path::Path) -> Result<Self> {
+        let content = std::fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config file {:?}", config_path))?;
+
+        let config: DaemonConfig = serde_json::from_str(&content)
+            .with_context(|| format!("Failed to parse JSON config from {:?}", config_path))?;
+
+        Ok(config)
+    }
+
+    /// Builds the tonic TLS config from the daemon config's TLS settings.
+    /// If cert/key paths are provided, uses them directly.
+    /// If cert_gen_params are provided and cert/key paths are not, generates
+    /// self-signed certificates via the certgen crate.
+    pub fn build_tls_config(&self) -> Result<Option<tonic::transport::ServerTlsConfig>> {
+        match &self.tls_config {
+            Some(tls) => {
+                // If cert and key paths are provided, read them directly.
+                if let (Some(cert_path), Some(key_path)) = (&tls.cert_path, &tls.key_path) {
+                    let cert_pem = std::fs::read_to_string(cert_path)
+                        .with_context(|| format!("Failed to read TLS cert {:?}", cert_path))?;
+                    let key_pem = std::fs::read_to_string(key_path)
+                        .with_context(|| format!("Failed to read TLS key {:?}", key_path))?;
+
+                    let identity = tonic::transport::Identity::from_pem(&cert_pem, &key_pem);
+
+                    let tls_config = tonic::transport::ServerTlsConfig::new()
+                        .identity(identity);
+
+                    Ok(Some(tls_config))
+                } else if let Some(gen_params) = &tls.cert_gen_params {
+                    // Generate self-signed certificates via certgen crate.
+                    let (cert_pem, key_pem) = certgen::generate_self_signed_cert(
+                        &gen_params.subject_name,
+                        gen_params.validity_days,
+                    )
+                        .with_context(|| "Failed to generate self-signed certificate")?;
+
+                    // Persist the generated cert so clients can trust it.
+                    if let Some(cert_out_path) = &gen_params.cert_out_path {
+                        std::fs::write(cert_out_path, &cert_pem)
+                            .with_context(|| format!("Failed to write generated cert to {:?}", cert_out_path))?;
+                    }
+
+                    let identity = tonic::transport::Identity::from_pem(&cert_pem, &key_pem);
+
+                    let tls_config = tonic::transport::ServerTlsConfig::new()
+                        .identity(identity);
+
+                    Ok(Some(tls_config))
+                } else {
+                    // No TLS config provided at all — plaintext.
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
+    }
+}

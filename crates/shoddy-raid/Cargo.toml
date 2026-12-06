@@ -10,6 +10,8 @@ blake3 = "1.5"
 hex = "0.4"
 vdisk = { path = "../vdisk" }
 libsraid = { path = "../libsraid" }
+daemon = { path = "../daemon" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 udev = "0.9"
