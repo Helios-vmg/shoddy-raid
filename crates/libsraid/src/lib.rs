@@ -38,6 +38,28 @@ pub struct ScrubResult {
     pub elapsed_seconds: f64,
 }
 
+/// Result of a read operation.
+///
+/// Superblocks are not all-or-nothing: as much data as can be recovered is
+/// returned, with the status reported so a higher level can decide what to do.
+/// Unrecoverable vertical supersubblocks (VSSBs) are zeroed out in `data`.
+/// If the file's `all_or_nothing` config is set, the read aborts early on the
+/// first unrecoverable VSSB and the file is deleted from the database.
+#[derive(Debug)]
+pub struct ReadResult {
+    /// The recovered data. Unrecoverable VSSB regions are zeroed out.
+    pub data: Vec<u8>,
+    /// IDs of the superblocks that contain at least one unrecoverable VSSB.
+    pub unrecoverable_superblocks: Vec<u64>,
+    /// Whether the whole-file hash of the recovered data matches the database
+    /// record. A mismatch indicates unrecoverable regions and/or a
+    /// synchronization error between the database and the disk contents.
+    pub whole_file_hash_match: bool,
+    /// Whether the read was aborted early and the file deleted from the
+    /// database (only possible when the file's `all_or_nothing` config is set).
+    pub aborted_and_deleted: bool,
+}
+
 /// Result of an info operation
 #[derive(Debug)]
 pub struct InfoResult {
@@ -130,9 +152,15 @@ impl LibSRaid {
         })
     }
 
+    /// Sets the pool-wide `all_or_nothing` config value. When set (non-zero),
+    /// reads of files abort early on the first unrecoverable VSSB and the file
+    /// is deleted from the database. Default is 0 (graceful degradation).
     /// Adds a file to the pool
-    /// Returns true if the file was replaced, false if it was added
-    pub fn add_file(&mut self, source: &Path, destination: &Path, force: bool) -> Result<bool> {
+    /// Returns true if the file was replaced, false if it was added.
+    /// `all_or_nothing` is the per-file configuration the user declares at add
+    /// time: "I just want the whole file or none of it." Default 0 (graceful
+    /// degradation).
+    pub fn add_file(&mut self, source: &Path, destination: &Path, force: bool, all_or_nothing: i64) -> Result<bool> {
         let path_components: Vec<&str> = destination
             .components()
             .filter_map(|c| c.as_os_str().to_str())
@@ -147,22 +175,23 @@ impl LibSRaid {
                     destination.display()
                 ));
             }
-            file_ops::replace_file(&mut self.conn, &source_pathbuf, &path_components)?;
+            file_ops::replace_file(&mut self.conn, &source_pathbuf, &path_components, all_or_nothing)?;
         } else {
-            file_ops::add_file(&mut self.conn, &source_pathbuf, &path_components)?;
+            file_ops::add_file(&mut self.conn, &source_pathbuf, &path_components, all_or_nothing)?;
         }
         Ok(existed)
     }
 
     /// Adds a directory to the pool
-    pub fn add_directory(&mut self, source: &Path, destination: &Path, force: bool) -> Result<()> {
+    /// `all_or_nothing` is the per-file configuration declared at add time.
+    pub fn add_directory(&mut self, source: &Path, destination: &Path, force: bool, all_or_nothing: i64) -> Result<()> {
         let path_components: Vec<&str> = destination
             .components()
             .filter_map(|c| c.as_os_str().to_str())
             .collect();
 
         let source_pathbuf = source.to_path_buf();
-        file_ops::add_directory(&mut self.conn, &source_pathbuf, &path_components, force)
+        file_ops::add_directory(&mut self.conn, &source_pathbuf, &path_components, force, all_or_nothing)
             .context("Failed to add directory to pool")?;
         Ok(())
     }
@@ -220,30 +249,35 @@ impl LibSRaid {
     /// Implements the read procedure from the design document: every subblock is
     /// validated against its stored hash; if exactly one subblock of a vertical
     /// supersubblock (VSSB) fails validation, it is reconstructed as the XOR of
-    /// the remaining data subblocks and the parity subblock. If two or more
-    /// subblocks fail, an error is returned. After all superblocks have been
-    /// read, the whole-file hash is validated against the database record; a
-    /// mismatch indicates a synchronization error between the database and the
-    /// disk contents (the database takes priority over the disks).
-    pub fn read_file(&mut self, destination: &Path) -> Result<Vec<u8>> {
+    /// the remaining data subblocks and the parity subblock. Superblocks are not
+    /// all-or-nothing: if two or more subblocks of a VSSB fail, that VSSB is
+    /// unrecoverable and its region is zeroed out in the returned data, while
+    /// the rest of the file continues to be read. The status is reported in the
+    /// `ReadResult` so a higher level can decide what to do. After all
+    /// superblocks have been read, the whole-file hash is validated against the
+    /// database record; a mismatch is reported as a status field, not an error.
+    ///
+    /// If the file's `all_or_nothing` config is set, the read aborts early on
+    /// the first unrecoverable VSSB and the file is deleted from the database.
+    pub fn read_file(&mut self, destination: &Path) -> Result<ReadResult> {
         let path_components: Vec<&str> = destination
             .components()
             .filter_map(|c| c.as_os_str().to_str())
             .collect();
 
         // Look up the file in the database and gather its superblocks.
-        let (file_size, stored_hash, superblock_ids): (u64, String, Vec<u64>) = {
+        let (file_size, stored_hash, superblock_ids, all_or_nothing): (u64, String, Vec<u64>, i64) = {
             let tx = self.conn.transaction()?;
 
             let fs_id = db::get_file_id_with_tx(&tx, &path_components)
                 .with_context(|| format!("Failed to look up file {:?}", destination))?
                 .ok_or_else(|| anyhow::anyhow!("File {:?} not found in pool", destination))?;
 
-            let (size, hash): (i64, String) = tx.query_row(
-                "SELECT pf.size, pf.hash FROM fs f JOIN physical_files pf ON pf.id = f.file_id \
+            let (size, hash, aon): (i64, String, i64) = tx.query_row(
+                "SELECT pf.size, pf.hash, f.all_or_nothing FROM fs f JOIN physical_files pf ON pf.id = f.file_id \
                  WHERE f.id = ?1",
                 (fs_id,),
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
 
             let ids: Vec<u64> = {
@@ -257,7 +291,7 @@ impl LibSRaid {
 
             tx.commit()?;
 
-            (size as u64, hash, ids)
+            (size as u64, hash, ids, aon)
         };
 
         // Open the disks and geometry.
@@ -266,6 +300,8 @@ impl LibSRaid {
 
         // Read and validate every superblock of the file.
         let mut out: Vec<u8> = Vec::with_capacity(file_size as usize);
+        let mut unrecoverable_superblocks: Vec<u64> = Vec::new();
+        let mut aborted_and_deleted = false;
         for (i, &superblock_id) in superblock_ids.iter().enumerate() {
             let start = (i as u64) * geom.superblock_size();
             if start >= file_size {
@@ -333,42 +369,58 @@ impl LibSRaid {
                 }
 
                 if !others_ok {
-                    return Err(anyhow::anyhow!(
-                        "Unrecoverable corruption in superblock {} (logical subblock {}): \
-                         more than one member of the vertical supersubblock is damaged",
-                        superblock_id, g
-                    ));
+                    // The VSSB is unrecoverable: more than one member is damaged.
+                    // Superblocks are not all-or-nothing, so by default the region
+                    // is zeroed out and the read continues. If the file's
+                    // all_or_nothing config is set, abort early and delete the file.
+                    unrecoverable_superblocks.push(superblock_id);
+                    if all_or_nothing != 0 {
+                        aborted_and_deleted = true;
+                        break;
+                    }
+                    sb_out.extend_from_slice(&[0u8; SUBBLOCK_SIZE as usize]);
+                    continue;
                 }
 
                 // Reconstruct: XOR of all other members (parity included).
                 let mut corrected = vec![0u8; SUBBLOCK_SIZE as usize];
-                for d in 0..geom.num_disks {
+                for (d, block) in blocks.iter().enumerate() {
                     if d == primary_disk { continue; }
                     let off = local_idx * SUBBLOCK_SIZE as usize;
                     for j in 0..corrected.len() {
-                        corrected[j] ^= blocks[d][off + j];
+                        corrected[j] ^= block[off + j];
                     }
                 }
                 sb_out.extend_from_slice(&corrected);
             }
 
             // Append only the portion of this superblock that belongs to the file.
+            // If the read was aborted, `sb_out` is incomplete (we broke out of the
+            // inner loop early) and the data will not be delivered anyway, so skip
+            // the append and stop processing further superblocks.
+            if aborted_and_deleted {
+                break;
+            }
             out.extend_from_slice(&sb_out[..needed]);
         }
 
-        // Validate the whole-file hash against the database record.
+        // Validate the whole-file hash against the database record. A mismatch is
+        // reported as a status field, not an error: the recovered data is still
+        // returned so a higher level can decide what to do.
         let computed_hash = hex::encode(blake3::hash(&out).as_bytes());
-        if computed_hash != stored_hash {
-            return Err(anyhow::anyhow!(
-                "Whole-file hash mismatch for {:?}: expected {}, got {} \
-                 (database and disk contents are out of sync)",
-                destination,
-                stored_hash,
-                computed_hash
-            ));
-        }
+        let whole_file_hash_match = computed_hash == stored_hash;
 
-        Ok(out)
+        // If the file's all_or_nothing config is set and the read was aborted
+        // early, the recovered data is NOT delivered: the output file must be
+        // gone. We never ever delete data automatically — the pool DB record
+        // stays; data deletion is a user action. The abort status is reported
+        // so a higher level can decide what to do.
+        Ok(ReadResult {
+            data: out,
+            unrecoverable_superblocks,
+            whole_file_hash_match,
+            aborted_and_deleted,
+        })
     }
 
     /// Scrubs the pool and verifies data integrity

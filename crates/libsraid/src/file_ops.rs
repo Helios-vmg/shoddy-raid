@@ -7,13 +7,16 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// Adds a file to the pool after verifying it doesn't already exist.
+/// `all_or_nothing` is the per-file configuration the user declares at add time:
+/// "I just want the whole file or none of it." Default 0 (graceful degradation).
 pub fn add_file(
     conn: &mut Connection,
     real_file_path: &PathBuf,
     path_components: &[&str],
+    all_or_nothing: i64,
 ) -> Result<()> {
     let tx = conn.transaction()?;
-    let result = add_file_with_tx(&tx, real_file_path, path_components);
+    let result = add_file_with_tx(&tx, real_file_path, path_components, all_or_nothing);
     tx.commit()?;
     result
 }
@@ -22,6 +25,7 @@ fn add_file_with_tx(
     tx: &Transaction,
     real_file_path: &PathBuf,
     path_components: &[&str],
+    all_or_nothing: i64,
 ) -> Result<()> {
     let geom = db::get_geometry_with_tx(tx)?;
 
@@ -78,7 +82,7 @@ fn add_file_with_tx(
     // Finalize with database transaction
     let final_hash = hex::encode(hasher.finalize().as_bytes());
 
-    db::commit_file_with_tx(tx, path_components, file_size, &final_hash, &allocated_ids)
+    db::commit_file_with_tx(tx, path_components, file_size, &final_hash, &allocated_ids, all_or_nothing)
         .context("Failed to commit file to database")?;
 
     Ok(())
@@ -108,14 +112,16 @@ pub fn delete_file(tx: &Transaction, path_components: &[&str]) -> Result<()> {
 }
 
 /// Replaces an existing file in the pool with a new one.
+/// `all_or_nothing` is the per-file configuration the user declares at add time.
 pub fn replace_file(
     conn: &mut Connection,
     real_file_path: &PathBuf,
     path_components: &[&str],
+    all_or_nothing: i64,
 ) -> Result<()> {
     let tx = conn.transaction()?;
     delete_file(&tx, path_components)?;
-    add_file_with_tx(&tx, real_file_path, path_components)?;
+    add_file_with_tx(&tx, real_file_path, path_components, all_or_nothing)?;
     tx.commit()?;
     Ok(())
 }
@@ -124,9 +130,10 @@ fn replace_file_with_tx(
     tx: &Transaction,
     real_file_path: &PathBuf,
     path_components: &[&str],
+    all_or_nothing: i64,
 ) -> Result<()> {
     delete_file(tx, path_components)?;
-    add_file_with_tx(tx, real_file_path, path_components)?;
+    add_file_with_tx(tx, real_file_path, path_components, all_or_nothing)?;
     Ok(())
 }
 
@@ -137,14 +144,16 @@ fn replace_file_with_tx(
 /// * `dir_path` - Path to the local directory to add
 /// * `dst_path` - Path components where to store in the pool
 /// * `force` - If true, overwrite existing files; otherwise fail if any destination exists
+/// * `all_or_nothing` - Per-file configuration declared by the user at add time
 pub fn add_directory(
     conn: &mut Connection,
     dir_path: &Path,
     dst_path: &[&str],
     force: bool,
+    all_or_nothing: i64,
 ) -> Result<()> {
     let tx = conn.transaction()?;
-    add_directory_with_tx(&tx, dir_path, dst_path, force)?;
+    add_directory_with_tx(&tx, dir_path, dst_path, force, all_or_nothing)?;
     tx.commit()?;
     Ok(())
 }
@@ -154,6 +163,7 @@ fn add_directory_with_tx(
     dir_path: &Path,
     dst_path: &[&str],
     force: bool,
+    all_or_nothing: i64,
 ) -> Result<()> {
     use std::fs;
     use std::path::Path;
@@ -244,9 +254,9 @@ fn add_directory_with_tx(
         let src_path = dir_path.join(&rel_path);
 
         if db::file_exists_with_tx(tx, &full_dst_path)? {
-            replace_file_with_tx(tx, &src_path, &full_dst_path)?;
+            replace_file_with_tx(tx, &src_path, &full_dst_path, all_or_nothing)?;
         } else {
-            add_file_with_tx(tx, &src_path, &full_dst_path)?;
+            add_file_with_tx(tx, &src_path, &full_dst_path, all_or_nothing)?;
         }
     }
 

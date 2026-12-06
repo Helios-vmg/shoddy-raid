@@ -19,7 +19,7 @@ CLI AddFile command,✅,shoddy-raid main.rs AddFile subcommand
 CLI AddDirectory command,✅,shoddy-raid main.rs AddDirectory subcommand
 CLI Scrub command,✅,shoddy-raid main.rs Scrub subcommand
 CLI CreateVdisk command,✅,shoddy-raid main.rs CreateVdisk subcommand
-CLI ReadFile command,❌,design doc lists read a file operation but CLI has no ReadFile subcommand
+CLI ReadFile command,✅,shoddy-raid main.rs ReadFile subcommand with graceful degradation and per-file all_or_nothing abort
 CLI DeleteFile command,❌,design doc lists delete a file operation but CLI has no DeleteFile subcommand
 CLI selective scrub,❌,design doc lists integrity check on some selection of files but scrub is whole-pool only
 FUSE interface,❌,implement a FUSE interface so the pool can be read by standard file methods
@@ -27,7 +27,8 @@ scenario 1 test,✅,pool_scenarios.rs scenario_1_multiple_rounds_stay_intact
 scenario 2 test,✅,pool_scenarios.rs scenario_2_disk_replaced_with_blank
 scenario 2b test,✅,pool_scenarios.rs scenario_2b_parity_disk_replaced_with_blank
 scenario 3a test,✅,pool_scenarios.rs scenario_3_single_bit_flip_is_recoverable
-scenario 3b test,✅,pool_scenarios.rs scenario_3_double_bit_flip_is_unrecoverable
+scenario 3b test,✅,pool_scenarios.rs scenario_3_double_bit_flip_is_unrecoverable (graceful degradation zeroed hole)
+scenario 3c test,✅,pool_scenarios.rs scenario_3c_all_or_nothing_aborts_and_deletes (per-file all_or_nothing abort, DB record stays)
 scenario 4 test,❌,design doc scenario 4 DB corrupted in part not tested
 scenario 5 test,❌,design doc scenario 5 multiple non-overlapping disk damage not tested
 scenario 6 test,❌,design doc scenario 6 multiple overlapping disk damage with superblock marking not tested

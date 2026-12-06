@@ -271,6 +271,7 @@ pub fn commit_file_with_tx(
     file_size: u64,
     file_hash: &str,
     allocated_ids: &[u64],
+    all_or_nothing: i64,
 ) -> Result<()> {
     // Add physical file record
     let physical_file_id = add_physical_file(tx, file_size, file_hash)
@@ -282,9 +283,12 @@ pub fn commit_file_with_tx(
 
     // Create intermediate directories and add file entry
     let parent_id = ensure_path(tx, dst_path).context("Failed to ensure path")?;
+    // The all_or_nothing value is a per-file configuration declared by the user
+    // at add time: "I just want the whole file or none of it." Default 0
+    // (graceful degradation).
     tx.execute(
-        "INSERT INTO fs (name, parent, is_dir, is_virtual, file_id, all_or_nothing) VALUES (?1, ?2, 0, 0, ?3, 1)",
-        (&dst_path[dst_path.len() - 1], parent_id, physical_file_id),
+        "INSERT INTO fs (name, parent, is_dir, is_virtual, file_id, all_or_nothing) VALUES (?1, ?2, 0, 0, ?3, ?4)",
+        (&dst_path[dst_path.len() - 1], parent_id, physical_file_id, all_or_nothing),
     )?;
 
     Ok(())

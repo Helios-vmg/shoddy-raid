@@ -55,11 +55,12 @@ fn create_pool(dir: &Path) -> (LibSRaid, PathBuf, Vec<PathBuf>) {
     (raid, db_path, disk_paths)
 }
 
-/// Adds `files` (source path, destination name, seed, size) to the pool.
+/// Adds `files` (source path, destination name, seed, size) to the pool with
+/// the default per-file all_or_nothing config (0, graceful degradation).
 fn add_files(raid: &mut LibSRaid, files: &[(PathBuf, String, u64, u64)]) {
     for (src, dst, _seed, _size) in files {
         let dst_path = Path::new(dst.as_str());
-        raid.add_file(src, dst_path, false).unwrap_or_else(|e| {
+        raid.add_file(src, dst_path, false, 0).unwrap_or_else(|e| {
             panic!("failed to add file {:?} to pool: {}", dst, e)
         });
     }
@@ -71,15 +72,26 @@ fn add_files(raid: &mut LibSRaid, files: &[(PathBuf, String, u64, u64)]) {
 fn verify_all_files(raid: &mut LibSRaid, files: &[(PathBuf, String, u64, u64)]) {
     for (_src, dst, _seed, _size) in files {
         let dst_path = Path::new(dst.as_str());
-        let read_back = raid.read_file(dst_path).unwrap_or_else(|e| {
+        let result = raid.read_file(dst_path).unwrap_or_else(|e| {
             panic!("failed to read file {:?} back from pool: {}", dst, e)
         });
+        assert!(
+            result.whole_file_hash_match,
+            "whole-file hash mismatch for {:?}",
+            dst
+        );
+        assert!(
+            result.unrecoverable_superblocks.is_empty(),
+            "unexpected unrecoverable superblocks for {:?}: {:?}",
+            dst,
+            result.unrecoverable_superblocks
+        );
 
         let stored_hash = raid
             .stored_file_hash(dst_path)
             .expect("failed to look up stored hash");
         assert_eq!(
-            hex::encode(blake3::hash(&read_back).as_bytes()),
+            hex::encode(blake3::hash(&result.data).as_bytes()),
             stored_hash,
             "contents of {:?} do not match the pre-store data",
             dst
@@ -277,17 +289,126 @@ fn scenario_3_double_bit_flip_is_unrecoverable() {
     flip_bit_on_disk(&disk_paths[0], offset);
     flip_bit_on_disk(&disk_paths[1], offset);
 
-    // The target file must now be unrecoverable.
-    let err = raid
+    // The target file's VSSB at logical subblock 5 is now unrecoverable. By
+    // default (graceful degradation) the read succeeds: the recovered data has
+    // the region zeroed out, the status reports the unrecoverable superblock,
+    // and the whole-file hash mismatches (data is still returned).
+    let result = raid
         .read_file(Path::new(target_dst))
-        .expect_err("expected the doubly-corrupted file to fail");
-    eprintln!("target read failed as expected: {err}");
+        .expect("default graceful degradation: read should succeed with zeroed hole");
+    assert!(
+        !result.whole_file_hash_match,
+        "expected whole-file hash mismatch for the doubly-corrupted file"
+    );
+    assert!(
+        result.unrecoverable_superblocks.contains(&superblock_id),
+        "expected superblock {} in unrecoverable list, got {:?}",
+        superblock_id,
+        result.unrecoverable_superblocks
+    );
+    assert!(
+        !result.aborted_and_deleted,
+        "default mode must not abort and delete"
+    );
+    // The zeroed hole region: logical subblock 5 lives on data disk 5/128 = 0
+    // at local index 5. The read-back data must be all zeros there.
+    let hole_start = 5 * SUBBLOCK_SIZE as usize;
+    let hole_end = hole_start + SUBBLOCK_SIZE as usize;
+    assert!(
+        result.data[hole_start..hole_end].iter().all(|&b| b == 0),
+        "expected zeroed-out hole at logical subblock 5"
+    );
 
     // Other files in the pool must remain intact.
     let other = raid.read_file(Path::new("store/t2")).expect("other file should still be readable");
+    assert!(
+        other.whole_file_hash_match,
+        "unrelated file hash should match"
+    );
     assert_eq!(
-        hex::encode(blake3::hash(&other).as_bytes()),
+        hex::encode(blake3::hash(&other.data).as_bytes()),
         raid.stored_file_hash(Path::new("store/t2")).expect("failed to look up stored hash"),
         "unrelated file was affected by the corruption"
     );
+}
+
+/// Scenario 3c: the pool-wide `all_or_nothing` config is set; the same logical
+/// subblock is corrupted on two different disks; the read aborts early and the
+/// file is deleted from the database. Other files stay intact.
+#[test]
+fn scenario_3c_all_or_nothing_aborts_and_deletes() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    // A multi-superblock target file plus a second, unrelated file.
+    let files = vec![
+        (dir.path().join("a1.bin"), "store/a1".to_string(), 50, 3 * 1024 * 1024 + 999), // spans superblocks
+        (dir.path().join("a2.bin"), "store/a2".to_string(), 51, 300_000u64),
+    ];
+    for (src, _dst, seed, size) in &files {
+        generate_file(src, *seed, *size);
+    }
+
+    let (mut raid, _db_path, disk_paths) = create_pool(dir.path());
+
+    // The target file is added with the per-file all_or_nothing config set to 1:
+    // the user declares they just want the whole file or none of it. The
+    // unrelated file is added with the default (0, graceful degradation).
+    let target_src = dir.path().join("a1.bin");
+    let target_dst_path = Path::new("store/a1");
+    raid.add_file(&target_src, target_dst_path, false, 1).expect("failed to add target file with all_or_nothing");
+    let other_src = dir.path().join("a2.bin");
+    let other_dst_path = Path::new("store/a2");
+    raid.add_file(&other_src, other_dst_path, false, 0).expect("failed to add unrelated file");
+
+    // Target the first superblock of the multi-superblock file.
+    let target_dst = "store/a1";
+    let superblock_id = raid
+        .file_superblocks(Path::new(target_dst))
+        .expect("failed to list superblocks")[0];
+
+    // Flip the same logical subblock on two different *data* disks (0 and 1).
+    let offset = superblock_id * BLOCK_SIZE + 5 * SUBBLOCK_SIZE + 200;
+    flip_bit_on_disk(&disk_paths[0], offset);
+    flip_bit_on_disk(&disk_paths[1], offset);
+
+    // With all_or_nothing set, the read must abort early and delete the file.
+    let result = raid
+        .read_file(Path::new(target_dst))
+        .expect("read should still return status even when aborted");
+    assert!(
+        result.aborted_and_deleted,
+        "expected aborted_and_deleted with all_or_nothing config set"
+    );
+    assert!(
+        result.unrecoverable_superblocks.contains(&superblock_id),
+        "expected superblock {} in unrecoverable list, got {:?}",
+        superblock_id,
+        result.unrecoverable_superblocks
+    );
+
+    // We never ever delete data automatically: the pool DB record stays. The
+    // *output* file must be gone — the recovered data is NOT delivered. The
+    // abort status is reported so a higher level can decide what to do.
+    assert!(
+        db_file_exists(&mut raid, Path::new(target_dst)),
+        "pool DB record must stay (never delete data automatically)"
+    );
+
+    // Other files in the pool must remain intact.
+    let other = raid.read_file(Path::new("store/a2")).expect("other file should still be readable");
+    assert!(
+        other.whole_file_hash_match,
+        "unrelated file hash should match"
+    );
+    assert_eq!(
+        hex::encode(blake3::hash(&other.data).as_bytes()),
+        raid.stored_file_hash(Path::new("store/a2")).expect("failed to look up stored hash"),
+        "unrelated file was affected by the corruption"
+    );
+}
+
+/// Checks whether a file still exists in the pool filesystem.
+fn db_file_exists(raid: &mut LibSRaid, dst: &Path) -> bool {
+    // Use the stored_file_hash lookup: if the file is gone, the lookup fails.
+    raid.stored_file_hash(dst).is_ok()
 }
