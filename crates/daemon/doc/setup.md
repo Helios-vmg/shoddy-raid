@@ -177,6 +177,44 @@ permissions `0b0010`, his effective permissions are `0b0011`.
 Permissions only control the *callability* of RPC methods; they do not control
 access to the file system or to specific files within the pool.
 
+## Setting up the root account and group
+
+The workspace root provides a script that sets up the root account and root
+group in the daemon's auth database via `sqlite3`, both with unrestricted
+permissions:
+
+```sh
+./setup-root.sh
+```
+
+Options:
+
+- `--auth-db /path/to/auth.db` — use a different auth database path.
+
+Defaults:
+
+- Auth DB `/srv/pool/auth.db`.
+- Username `root`, default password `root`.
+- Group name `root`, unrestricted permissions (all 64 bits set).
+- root user own permissions unrestricted; membership in group root.
+- Effective permissions verified as unrestricted (OR-mask of own + group).
+
+Note: SQLite stores integers as signed 64-bit, so the "unrestricted" mask is
+stored as `-1` (i64); the daemon reads it back as `i64 -> u64` =
+`18446744073709551615` (all 64 bits set). The script inserts `-1` and verifies
+the effective permissions against `-1`.
+
+Requires the `sqlite3` CLI (Debian: `sudo apt-get install sqlite3`). The
+script inserts the user, group, and membership rows directly via sqlite3. The
+root password hash is hard-coded in the script (computed via the tiny example
+binary `crates/daemon/examples/hash_password.rs`; the salt is fixed so the
+hash is deterministic). The hash_password example is kept for computing hashes
+of other passwords. If the auth DB file does not exist, the script creates it
+and applies the schema (`crates/daemon/doc/auth_schema.txt`).
+
+The root account's default password is `root` — the user is expected to change
+it once they log in (via the `ChangePassword` RPC).
+
 ## Clients
 
 Any gRPC client can talk to the daemon. The proto files in
