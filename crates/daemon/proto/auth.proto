@@ -7,6 +7,10 @@ package shoddyraid;
 // are his own bitwise-ORed the permissions of all the groups he belongs to.
 // Permissions only control callability of RPC methods, not file system access.
 service AuthService {
+  // Authenticate a user: verify username/password against the stored hash.
+  // Always callable (self-authentication, no permission check).
+  rpc Authenticate (AuthenticateRequest) returns (AuthenticateResponse);
+
   // Create a new user.
   rpc CreateUser (CreateUserRequest) returns (CreateUserResponse);
 
@@ -36,6 +40,15 @@ service AuthService {
 }
 
 // --- Request / Response message types ---
+
+message AuthenticateRequest {
+  string username = 1;
+  string password = 2;
+}
+
+message AuthenticateResponse {
+  // Empty — success is indicated by absence of error.
+}
 
 message CreateUserRequest {
   string username = 1;

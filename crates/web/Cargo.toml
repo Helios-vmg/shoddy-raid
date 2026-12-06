@@ -1,0 +1,17 @@
+[package]
+name = "web"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+daemon = { path = "../daemon" }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["fs"] }
+tonic = { version = "0.14", features = ["tls-aws-lc"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+rand = "0.8.5"
+hex = "0.4"

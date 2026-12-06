@@ -1,0 +1,10 @@
+{
+  "name": "shoddy-raid-web-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser SPA frontend for the shoddy-raid web interface; talks directly to the daemon via gRPC-Web.",
+  "dependencies": {
+    "grpc-web": "^2.1.1",
+    "google-protobuf": "^3.21.2"
+  }
+}

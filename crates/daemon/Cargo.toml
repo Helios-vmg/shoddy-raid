@@ -8,6 +8,7 @@ libsraid = { path = "../libsraid" }
 certgen = { path = "../certgen" }
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
 tonic-prost = "0.14"
+tonic-web = "0.14"
 prost = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 tokio-stream = "0.1"

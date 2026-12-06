@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 /// The daemon configuration, parsed from a JSON config file.
 /// Specifies: endpoint (TCP address), pool DB path, auth DB path,
-/// TLS cert/key paths or generation parameters.
+/// TLS cert/key paths or generation parameters, UDP beacon settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
     /// TCP endpoint address the daemon listens on (e.g. "0.0.0.0:9000").
@@ -19,6 +19,12 @@ pub struct DaemonConfig {
     /// TLS configuration: cert and key paths, or generation parameters.
     /// If None, the daemon runs without TLS (plaintext).
     pub tls_config: Option<TlsConfig>,
+
+    /// UDP beacon port the daemon broadcasts on (e.g. 9001).
+    pub beacon_port: u16,
+
+    /// Interval in seconds between UDP beacon broadcasts.
+    pub beacon_interval_seconds: u64,
 }
 
 /// TLS configuration for the daemon's gRPC transport.

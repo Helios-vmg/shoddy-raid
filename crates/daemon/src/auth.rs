@@ -42,6 +42,22 @@ fn verify_password(password: &str, stored_hash: &str) -> Result<bool> {
     Ok(verified)
 }
 
+/// Authenticates a user: verifies the password against the stored hash.
+/// Returns true if the password matches, false otherwise.
+/// Always callable (self-authentication, no permission check).
+pub fn authenticate(conn: &Connection, username: &str, password: &str) -> Result<bool> {
+    let stored_hash: String = conn.query_row(
+        "SELECT password_hash FROM users WHERE username = ?1",
+        (username,),
+        |row| row.get(0),
+    )
+    .with_context(|| format!("Failed to look up user '{}' password hash", username))?;
+
+    let verified = verify_password(password, &stored_hash)?;
+
+    Ok(verified)
+}
+
 /// Creates a new user with the given username and password.
 /// The password is hashed with argon2id and stored in the DB.
 /// Default permissions bitmask is 0 (no permissions).
