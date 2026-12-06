@@ -1,0 +1,40 @@
+name,done?,description
+pool creation,✅,LibSRaid::create with SQLite DB schema from doc/schema.txt
+pool opening,✅,LibSRaid::open existing pool
+file add,✅,file_ops::add_file with superblock allocation and BLAKE3 hashing
+file replace,✅,file_ops::replace_file (delete then add)
+file delete,✅,db::delete_file_with_tx removes fs entry and resets superblocks
+directory recursive add,✅,file_ops::add_directory collects entries and adds/replaces files
+file read with validation,✅,LibSRaid::read_file per-subblock BLAKE3 check and XOR parity reconstruction
+whole-file hash validation,✅,read_file validates whole-file hash against DB record
+whole-pool scrub,✅,LibSRaid::scrub detects and repairs single-disk corruption
+pool info reporting,✅,LibSRaid::info returns geometry capacity efficiency disk info
+device abstraction,✅,Device trait with BlockDevice and VDisk implementations
+Linux udev serial/block_size,✅,sys::get_disk_serial and get_block_size via udev on Linux
+Windows serial/block_size,✅,sys::get_disk_serial and get_block_size via DeviceIoControl on Windows
+vdisk library,✅,VDisk struct with header block table serial uncommitted blocks
+CLI Create command,✅,shoddy-raid main.rs Create subcommand
+CLI Info command,✅,shoddy-raid main.rs Info subcommand
+CLI AddFile command,✅,shoddy-raid main.rs AddFile subcommand
+CLI AddDirectory command,✅,shoddy-raid main.rs AddDirectory subcommand
+CLI Scrub command,✅,shoddy-raid main.rs Scrub subcommand
+CLI CreateVdisk command,✅,shoddy-raid main.rs CreateVdisk subcommand
+CLI ReadFile command,❌,design doc lists read a file operation but CLI has no ReadFile subcommand
+CLI DeleteFile command,❌,design doc lists delete a file operation but CLI has no DeleteFile subcommand
+CLI selective scrub,❌,design doc lists integrity check on some selection of files but scrub is whole-pool only
+FUSE interface,❌,implement a FUSE interface so the pool can be read by standard file methods
+scenario 1 test,✅,pool_scenarios.rs scenario_1_multiple_rounds_stay_intact
+scenario 2 test,✅,pool_scenarios.rs scenario_2_disk_replaced_with_blank
+scenario 2b test,✅,pool_scenarios.rs scenario_2b_parity_disk_replaced_with_blank
+scenario 3a test,✅,pool_scenarios.rs scenario_3_single_bit_flip_is_recoverable
+scenario 3b test,✅,pool_scenarios.rs scenario_3_double_bit_flip_is_unrecoverable
+scenario 4 test,❌,design doc scenario 4 DB corrupted in part not tested
+scenario 5 test,❌,design doc scenario 5 multiple non-overlapping disk damage not tested
+scenario 6 test,❌,design doc scenario 6 multiple overlapping disk damage with superblock marking not tested
+read_errors column usage,❌,schema has read_errors column but code doesn't populate or use it for marking damaged superblocks
+small file efficiency abstraction,❌,design doc mentions additional abstractions for storing small files efficiently not implemented
+post-write read verification,❌,design doc mentions file may be read again after write to notify user not implemented
+clippy warnings libsraid,❌,3 warnings needless_range_loop chunks_exact immediate deref
+clippy warnings vdisk,❌,1 warning clone on Copy type
+dead_code markers,❌,#[allow(dead_code)] on get_disks get_geometry delete_file split_path join_path
+duplicate constants,❌,BLOCK_SIZE DATA_SIZE HASH_SIZE SUBBLOCK_SIZE SUBBLOCKS_PER_BLOCK HASH_BYTES duplicated across lib.rs db.rs pool.rs
