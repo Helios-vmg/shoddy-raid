@@ -23,8 +23,9 @@ scope: use the `shoddy-raid` CLI (`create`, `create-vdisk`) for that.
 cargo build --workspace
 ```
 
-This builds the `daemon` crate (the gRPC server) and the `certgen` crate (used
-to generate self-signed TLS certificates).
+This builds the `daemon` crate (the gRPC server), the `web` crate (the web
+interface; see `crates/web/doc/setup.md` for its setup and configuration), and
+the `certgen` crate (used to generate self-signed TLS certificates).
 
 ## Configuration file
 
@@ -39,6 +40,8 @@ passed on the command line (see [Running](#running)).
 | `pool_db_path`   | string   | yes      | Path to the SQLite database of the *existing* pool to serve.                |
 | `auth_db_path`   | string   | yes      | Path to the SQLite auth database (users/groups/permissions). Created if it does not exist. |
 | `tls_config`     | object   | no       | TLS settings. If omitted, the daemon listens in plaintext (no TLS).         |
+| `beacon_port`    | number   | yes      | UDP port the daemon broadcasts its beacon on, e.g. `9001`. Web servers listen on this port to discover daemons. |
+| `beacon_interval_seconds` | number | yes  | Interval in seconds between UDP beacon broadcasts (e.g. `5`).               |
 
 ### `tls_config` fields
 
@@ -67,6 +70,8 @@ present but neither mode is configured, the daemon falls back to plaintext.
   "endpoint": "0.0.0.0:9000",
   "pool_db_path": "/srv/pool/pool.db",
   "auth_db_path": "/srv/pool/auth.db",
+  "beacon_port": 9001,
+  "beacon_interval_seconds": 5,
   "tls_config": {
     "cert_gen_params": {
       "subject_name": "localhost",
@@ -84,6 +89,8 @@ present but neither mode is configured, the daemon falls back to plaintext.
   "endpoint": "127.0.0.1:9000",
   "pool_db_path": "/srv/pool/pool.db",
   "auth_db_path": "/srv/pool/auth.db",
+  "beacon_port": 9001,
+  "beacon_interval_seconds": 5,
   "tls_config": {
     "cert_path": "/etc/shoddy-raid/server.pem",
     "key_path": "/etc/shoddy-raid/server.key"
@@ -97,7 +104,9 @@ present but neither mode is configured, the daemon falls back to plaintext.
 {
   "endpoint": "127.0.0.1:9000",
   "pool_db_path": "/srv/pool/pool.db",
-  "auth_db_path": "/srv/pool/auth.db"
+  "auth_db_path": "/srv/pool/auth.db",
+  "beacon_port": 9001,
+  "beacon_interval_seconds": 5
 }
 ```
 
@@ -126,7 +135,10 @@ On startup the daemon:
 2. Opens (or creates) the auth database (`auth_db_path`) and initializes its
    schema.
 3. Loads or generates the TLS identity.
-4. Listens on `endpoint`, serving both `PoolService` and `AuthService`.
+4. Spawns a UDP beacon broadcaster: it sends a JSON payload
+   (`{daemon_id, endpoint}`) to `255.255.255.255:<beacon_port>` every
+   `beacon_interval_seconds`, so web servers on the subnet can discover it.
+5. Listens on `endpoint`, serving both `PoolService` and `AuthService`.
 
 ## RPC surface
 

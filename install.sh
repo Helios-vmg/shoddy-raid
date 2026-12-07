@@ -65,7 +65,9 @@ if [[ ! -f "$CONFIG_PATH" ]]; then
 {
   "endpoint": "0.0.0.0:9000",
   "pool_db_path": "/srv/pool/pool.db",
-  "auth_db_path": "/srv/pool/auth.db"
+  "auth_db_path": "/srv/pool/auth.db",
+  "beacon_port": 9001,
+  "beacon_interval_seconds": 5
 }
 EOF
     echo "Created default config at $CONFIG_PATH (plaintext, no TLS)."
