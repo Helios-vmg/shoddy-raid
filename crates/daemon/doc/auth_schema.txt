@@ -1,14 +1,19 @@
+-- Permissions are comma-separated qualified RPC names (e.g. "PoolService/ReadFile,AuthService/ListUsers").
+-- The special entry "*" grants every RPC and is stored verbatim; a column value may be a bare "*".
+-- A user's effective permissions are the union
+-- of his own permissions and all his groups' permissions; they are computed at login time into an
+-- in-memory map used for per-RPC enforcement (not stored — deducible from these columns).
 create table users(
 	id integer primary key autoincrement,
 	username text not null unique,
 	password_hash text not null,
-	permissions_bitmask integer not null default 0
+	permissions text not null default ''
 );
 
 create table groups(
 	id integer primary key autoincrement,
 	name text not null unique,
-	permissions_bitmask integer not null default 0
+	permissions text not null default ''
 );
 
 create table user_groups(

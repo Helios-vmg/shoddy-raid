@@ -3,8 +3,10 @@ syntax = "proto3";
 package shoddyraid;
 
 // AuthService exposes the SQLite-backed authentication system.
-// Users and groups; permissions are OR-masked: a user's effective permissions
-// are his own bitwise-ORed the permissions of all the groups he belongs to.
+// Users and groups; permissions are comma-separated qualified RPC names
+// (e.g. "PoolService/ReadFile,AuthService/ListUsers"); the special entry "*"
+// grants every RPC. A user's effective permissions are the union of his own
+// permissions and all his groups' permissions, computed at login time.
 // Permissions only control callability of RPC methods, not file system access.
 service AuthService {
   // Authenticate a user: verify username/password against the stored hash.
@@ -14,8 +16,16 @@ service AuthService {
   // Create a new user.
   rpc CreateUser (CreateUserRequest) returns (CreateUserResponse);
 
-  // Change a user's password.
+  // Change a user's password (verifies the old one first). Gated by the
+  // AuthService/ChangePassword permission — an admin operation that may target
+  // any user, not just the caller.
   rpc ChangePassword (ChangePasswordRequest) returns (ChangePasswordResponse);
+
+  // Change the caller's OWN password. Always callable by any authenticated
+  // session — it is NOT gated by permissions and can never be granted or
+  // revoked as a permission. The daemon verifies that `username` matches the
+  // owner of the presenting session token.
+  rpc ChangeOwnPassword (ChangeOwnPasswordRequest) returns (ChangeOwnPasswordResponse);
 
   // Create a new group.
   rpc CreateGroup (CreateGroupRequest) returns (CreateGroupResponse);
@@ -26,17 +36,33 @@ service AuthService {
   // Get the groups a user belongs to.
   rpc GetGroupsForUser (GetGroupsForUserRequest) returns (GetGroupsForUserResponse);
 
-  // Set a user's own permissions bitmask.
+  // Set a user's own permissions string (comma-separated qualified RPC names).
   rpc SetUserPermissions (SetUserPermissionsRequest) returns (SetUserPermissionsResponse);
 
-  // Get a user's effective permissions bitmask (OR-masked with all groups).
+  // Get a user's effective permissions string (union of own + all groups).
   rpc GetUserPermissions (GetUserPermissionsRequest) returns (GetUserPermissionsResponse);
 
-  // Set a group's permissions bitmask.
+  // Set a group's permissions string.
   rpc SetGroupPermissions (SetGroupPermissionsRequest) returns (SetGroupPermissionsResponse);
 
-  // Get a group's permissions bitmask.
+  // Get a group's permissions string.
   rpc GetGroupPermissions (GetGroupPermissionsRequest) returns (GetGroupPermissionsResponse);
+
+  // Invalidate a session token (logout).
+  rpc Logout (LogoutRequest) returns (LogoutResponse);
+
+  // List all users with their own permissions and group memberships.
+  rpc ListUsers (ListUsersRequest) returns (ListUsersResponse);
+
+  // List all groups with their permissions strings.
+  rpc ListGroups (ListGroupsRequest) returns (ListGroupsResponse);
+
+  // Reset a user's password without knowing the old one (admin action).
+  rpc ResetUserPassword (ResetUserPasswordRequest) returns (ResetUserPasswordResponse);
+
+  // List all valid permission names: the wildcard plus every qualified RPC
+  // name that may be granted. Clients use this to render permission pickers.
+  rpc ListPermissions (ListPermissionsRequest) returns (ListPermissionsResponse);
 }
 
 // --- Request / Response message types ---
@@ -47,7 +73,9 @@ message AuthenticateRequest {
 }
 
 message AuthenticateResponse {
-  // Empty — success is indicated by absence of error.
+  // Session token issued on successful authentication. The client must send it
+  // back as the "shoddyraid-session" metadata key on every subsequent RPC call.
+  string token = 1;
 }
 
 message CreateUserRequest {
@@ -66,6 +94,18 @@ message ChangePasswordRequest {
 }
 
 message ChangePasswordResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+message ChangeOwnPasswordRequest {
+  // MUST be the username owning the presenting session token, otherwise the
+  // daemon rejects the call with PERMISSION_DENIED.
+  string username = 1;
+  string old_password = 2;
+  string new_password = 3;
+}
+
+message ChangeOwnPasswordResponse {
   // Empty — success is indicated by absence of error.
 }
 
@@ -96,7 +136,9 @@ message GetGroupsForUserResponse {
 
 message SetUserPermissionsRequest {
   string username = 1;
-  uint64 permissions_bitmask = 2;
+  // Comma-separated qualified RPC names (e.g. "PoolService/ReadFile,AuthService/ListUsers");
+  // the special entry "*" grants every RPC.
+  string permissions = 2;
 }
 
 message SetUserPermissionsResponse {
@@ -108,14 +150,15 @@ message GetUserPermissionsRequest {
 }
 
 message GetUserPermissionsResponse {
-  // The effective permissions bitmask: user's own permissions bitwise-ORed
-  // with the permissions of all groups he belongs to.
-  uint64 effective_permissions_bitmask = 1;
+  // The effective permissions string: union of the user's own permissions and
+  // the permissions of all groups he belongs to ("*" if any part grants it).
+  string effective_permissions = 1;
 }
 
 message SetGroupPermissionsRequest {
   string name = 1;
-  uint64 permissions_bitmask = 2;
+  // Comma-separated qualified RPC names; "*" grants every RPC.
+  string permissions = 2;
 }
 
 message SetGroupPermissionsResponse {
@@ -127,5 +170,65 @@ message GetGroupPermissionsRequest {
 }
 
 message GetGroupPermissionsResponse {
-  uint64 permissions_bitmask = 1;
+  // Comma-separated qualified RPC names; "*" grants every RPC.
+  string permissions = 1;
+}
+
+message LogoutRequest {
+  // The session token to invalidate.
+  string token = 1;
+}
+
+message LogoutResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+message ListUsersRequest {
+  // Empty — lists every user in the auth database.
+}
+
+message UserEntry {
+  string username = 1;
+  // The user's OWN permissions string (not unioned with groups).
+  string permissions = 2;
+  // Names of the groups this user belongs to.
+  repeated string group_names = 3;
+}
+
+message ListUsersResponse {
+  repeated UserEntry users = 1;
+}
+
+message ListGroupsRequest {
+  // Empty — lists every group in the auth database.
+}
+
+message GroupEntry {
+  string name = 1;
+  // Comma-separated qualified RPC names; "*" grants every RPC.
+  string permissions = 2;
+}
+
+message ListGroupsResponse {
+  repeated GroupEntry groups = 1;
+}
+
+message ResetUserPasswordRequest {
+  string username = 1;
+  // The new password to set (hashed server-side). No old password required.
+  string new_password = 2;
+}
+
+message ResetUserPasswordResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+message ListPermissionsRequest {
+  // Empty — lists every valid permission name.
+}
+
+message ListPermissionsResponse {
+  // The wildcard entry ("*") first, then the qualified RPC names in a stable
+  // order (service, then method).
+  repeated string permissions = 1;
 }

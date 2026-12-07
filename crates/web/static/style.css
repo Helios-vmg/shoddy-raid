@@ -1,41 +1,178 @@
 /* shoddy-raid web interface styling */
 
-body {
-    font-family: system-ui, sans-serif;
-    margin: 0;
-    padding: 1rem;
-    background: #f5f5f5;
-    color: #222;
+/* Theme tokens. Light values are the default; dark values apply when the OS
+   requests a dark color scheme (pure CSS media query — no JS needed, and it
+   tracks live changes to the system setting). */
+:root {
+    color-scheme: light dark;
+    --bg: #f5f6f8;
+    --fg: #222;
+    --surface: #fff;
+    --border: #ddd;
+    --border-soft: #e3e6ea;
+    --heading: #333;
+    --text-secondary: #444;
+    --muted: #777;
+    --accent: #4a90e2;
+    --accent-hover: #357abd;
+    --link: #357abd;
+    --hover-row: #eef3f9;
+    --status-bg: #eef1f4;
+    --error-bg: #fdecea;
+    --error-fg: #b71c1c;
+    --input-border: #ccc;
+    --thead-bg: #f0f2f5;
 }
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #1a1d21;
+        --fg: #e6e8eb;
+        --surface: #24282e;
+        --border: #3a4048;
+        --border-soft: #333941;
+        --heading: #f0f2f5;
+        --text-secondary: #c6cad1;
+        --muted: #9aa1ab;
+        --accent: #4a90e2;
+        --accent-hover: #6cb1f0;
+        --link: #6cb1f0;
+        --hover-row: #2e343c;
+        --status-bg: #2a2f36;
+        --error-bg: #452728;
+        --error-fg: #ff9b9b;
+        --input-border: #4a515b;
+        --thead-bg: #2c3138;
+    }
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-size: 14px;
+}
+
+.hidden {
+    display: none !important;
+}
+
+/* --- Top bar --- */
+
+#topbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.6rem 1rem;
+    background: #2c3e50;
+    color: #fff;
+}
+
+#topbar button {
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+    border: none;
+    padding: 0.45rem 0.9rem;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.9rem;
+}
+
+#topbar button:hover {
+    background: rgba(255, 255, 255, 0.25);
+}
+
+#user-menu-wrap {
+    position: relative;
+}
+
+.dropdown {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    margin: 0;
+    padding: 0.3rem 0;
+    list-style: none;
+    background: var(--surface);
+    color: var(--fg);
+    border: 1px solid var(--input-border);
+    border-radius: 4px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    min-width: 180px;
+}
+
+.dropdown li {
+    padding: 0.5rem 1rem;
+    cursor: pointer;
+}
+
+.dropdown li:hover {
+    background: var(--hover-row);
+}
+
+/* --- Layout --- */
 
 #app {
-    max-width: 800px;
+    max-width: 1100px;
     margin: 0 auto;
+    padding: 1rem;
 }
 
-section {
-    background: #fff;
-    border: 1px solid #ddd;
-    border-radius: 4px;
+.card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
     padding: 1rem;
     margin-bottom: 1rem;
 }
 
 h2 {
     margin-top: 0;
-    color: #333;
+    color: var(--heading);
 }
 
-h3 {
-    color: #444;
+.view-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+}
+
+h3, h4 {
+    color: var(--text-secondary);
     margin-bottom: 0.5rem;
 }
+
+.hint {
+    color: var(--muted);
+    font-size: 0.85rem;
+}
+
+/* --- Forms --- */
 
 form {
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
     margin-bottom: 1rem;
+    max-width: 420px;
+}
+
+.inline-form {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    max-width: none;
 }
 
 label {
@@ -43,34 +180,237 @@ label {
 }
 
 input {
-    padding: 0.5rem;
-    border: 1px solid #ccc;
+    padding: 0.45rem 0.6rem;
+    border: 1px solid var(--input-border);
     border-radius: 3px;
+    font-size: 0.9rem;
 }
 
 button {
-    padding: 0.5rem 1rem;
-    background: #4a90e2;
+    padding: 0.45rem 0.9rem;
+    background: var(--accent);
     color: #fff;
     border: none;
     border-radius: 3px;
     cursor: pointer;
+    font-size: 0.9rem;
 }
 
 button:hover {
-    background: #357abd;
+    background: var(--accent-hover);
 }
 
-div[id$="-status"], div[id$="-result"] {
-    padding: 0.5rem;
-    background: #eee;
+/* --- Status lines --- */
+
+.status {
+    padding: 0.4rem 0.6rem;
+    background: var(--status-bg);
     border-radius: 3px;
-    font-family: monospace;
+    font-family: ui-monospace, monospace;
+    white-space: pre-wrap;
+    min-height: 1em;
+}
+
+.status.error {
+    background: var(--error-bg);
+    color: var(--error-fg);
+}
+
+/* --- Breadcrumb --- */
+
+#breadcrumb {
+    padding: 0.5rem 0.2rem;
+    font-size: 0.95rem;
+}
+
+#breadcrumb a {
+    color: var(--link);
+    text-decoration: none;
+}
+
+#breadcrumb a:hover {
+    text-decoration: underline;
+}
+
+/* --- Tables (directory details, users, groups) --- */
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 0.75rem;
+    background: var(--surface);
+}
+
+th, td {
+    text-align: left;
+    padding: 0.45rem 0.6rem;
+    border-bottom: 1px solid var(--border-soft);
+    vertical-align: middle;
+}
+
+thead th {
+    background: var(--thead-bg);
+    font-weight: 600;
+    color: var(--text-secondary);
+    position: sticky;
+    top: 0;
+}
+
+th.num, td.num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+#dir-table tbody tr.entry-row {
+    cursor: pointer;
+}
+
+#dir-table tbody tr.entry-row:hover {
+    background: var(--hover-row);
+}
+
+#dir-table .col-icon {
+    width: 2rem;
+}
+
+td.error-text {
+    color: var(--error-fg);
+}
+
+.check-label {
+    display: inline-block;
+    margin-right: 0.8rem;
+    font-weight: normal;
+}
+
+/* Permission checkbox grid (admin tables): one row per permission name,
+   wildcard first. Compact so the table stays readable with ~25 entries. */
+.perm-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    max-width: 26rem;
+}
+
+.perm-check {
+    margin-right: 0.4rem;
+}
+
+.perms-input {
+    width: 9rem;
+}
+
+/* --- Admin lists (users / groups) --- */
+
+.admin-list {
+    list-style: none;
+    margin: 0 0 0.75rem 0;
+    padding: 0;
+    border: 1px solid var(--border-soft);
+    border-radius: 4px;
+}
+
+.list-row {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--border-soft);
+}
+
+.list-row:last-child {
+    border-bottom: none;
+}
+
+.list-name {
+    font-weight: 600;
+    min-width: 8rem;
+}
+
+.list-meta {
+    color: var(--muted);
+    font-size: 0.85rem;
+    flex: 1;
+}
+
+.row-btn {
+    padding: 0.3rem 0.7rem;
+    font-size: 0.85rem;
+}
+
+/* --- Detail screens (user / group editing) --- */
+
+.detail-actions {
+    display: flex;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+}
+
+#admin-user-detail .perm-grid,
+#admin-group-detail .perm-grid {
+    max-width: none;
+}
+
+/* --- Dialogs --- */
+
+.dialog-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(20, 24, 30, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+}
+
+.dialog {
+    width: min(560px, calc(100vw - 2rem));
+    max-height: calc(100vh - 4rem);
+    overflow-y: auto;
+    margin: 0;
+}
+
+.dialog.wide {
+    width: min(760px, calc(100vw - 2rem));
+}
+
+.dialog-actions {
+    display: flex;
+    gap: 0.5rem;
+    justify-content: flex-end;
+    margin-top: 0.75rem;
+}
+
+/* --- Pool space bar (used vs free) --- */
+
+.space-bar-wrap {
+    margin-bottom: 0.9rem;
+}
+
+.space-bar {
+    height: 18px;
+    background: var(--border-soft); /* free portion */
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.space-bar-used {
+    height: 100%;
+    width: 0;
+    background: #357abd;
+    transition: width 0.25s ease-out;
+}
+
+.space-bar-legend {
+    margin-top: 0.3rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
     white-space: pre-wrap;
 }
 
-#browse-tree {
-    padding: 0.5rem;
-    background: #eee;
-    border-radius: 3px;
+/* --- Login screen centering --- */
+
+#login-screen {
+    max-width: 420px;
+    margin: 10vh auto 0;
 }

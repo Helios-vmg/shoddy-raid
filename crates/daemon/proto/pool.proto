@@ -58,6 +58,12 @@ message ListDirectoryEntry {
   uint64 file_size = 3;
   // Whole-file BLAKE3 hash recorded in DB (only meaningful for files).
   string stored_hash = 4;
+  // Per-file all-or-nothing flag declared at add time (files only).
+  bool all_or_nothing = 5;
+  // Number of superblocks backing this file (0 for directories).
+  uint64 superblock_count = 6;
+  // IDs of the superblocks assigned to the file, in file order (files only).
+  repeated uint64 superblock_ids = 7;
 }
 
 message ListDirectoryResponse {
@@ -82,6 +88,20 @@ message InfoResult {
   uint64 raw_superblock_size = 8;
   uint64 logical_superblock_size = 9;
   repeated DiskInfo disks = 10;
+  // Total number of files stored in the pool (fs entries that are not dirs).
+  uint64 total_files = 11;
+  // Sum of the sizes of all physical files (bytes actually stored).
+  uint64 stored_file_bytes = 12;
+  // Number of distinct superblocks currently assigned to at least one file.
+  uint64 allocated_superblocks = 13;
+  // Used space: allocated_superblocks * logical_superblock_size (bytes).
+  uint64 used_bytes = 14;
+  // Free space: usable_pool_bytes - used_bytes, clamped to >= 0.
+  uint64 free_bytes = 15;
+  // Number of superblocks with read_errors > 0 (damage observed on reads/scrubs).
+  uint64 unusable_superblocks = 16;
+  // IDs of the unusable superblocks, in ascending order.
+  repeated uint64 unusable_superblock_ids = 17;
 }
 
 message ReadFileRequest {

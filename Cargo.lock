@@ -465,6 +465,7 @@ dependencies = [
  "hex",
  "libsraid",
  "prost",
+ "rand",
  "rusqlite",
  "rustls",
  "serde",

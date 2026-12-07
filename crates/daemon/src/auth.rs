@@ -60,12 +60,12 @@ pub fn authenticate(conn: &Connection, username: &str, password: &str) -> Result
 
 /// Creates a new user with the given username and password.
 /// The password is hashed with argon2id and stored in the DB.
-/// Default permissions bitmask is 0 (no permissions).
+/// Both permission strings start empty (no permissions).
 pub fn create_user(conn: &Connection, username: &str, password: &str) -> Result<()> {
     let password_hash = hash_password(password)?;
 
     conn.execute(
-        "INSERT INTO users (username, password_hash, permissions_bitmask) VALUES (?1, ?2, 0)",
+        "INSERT INTO users (username, password_hash, permissions) VALUES (?1, ?2, '')",
         (username, password_hash),
     )
     .with_context(|| format!("Failed to create user '{}'", username))?;
@@ -100,10 +100,10 @@ pub fn change_password(conn: &Connection, username: &str, old_password: &str, ne
 }
 
 /// Creates a new group with the given name.
-/// Default permissions bitmask is 0 (no permissions).
+/// The group starts with no permissions (empty string).
 pub fn create_group(conn: &Connection, name: &str) -> Result<()> {
     conn.execute(
-        "INSERT INTO groups (name, permissions_bitmask) VALUES (?1, 0)",
+        "INSERT INTO groups (name, permissions) VALUES (?1, '')",
         (name,),
     )
     .with_context(|| format!("Failed to create group '{}'", name))?;
@@ -171,68 +171,231 @@ pub fn get_groups_for_user(conn: &Connection, username: &str) -> Result<Vec<Stri
     Ok(group_names)
 }
 
-/// Sets a user's own permissions bitmask.
-pub fn set_user_permissions(conn: &Connection, username: &str, permissions_bitmask: u64) -> Result<()> {
+/// The canonical list of all permission names: the qualified RPC names
+/// (`<Service>/<Method>`) that a user or group may be granted.
+/// NOTE: `AuthService/ChangeOwnPassword` is deliberately ABSENT from this list.
+/// It is always permissible for any authenticated session (self-only, enforced
+/// by the daemon) and therefore can never be granted or revoked as a permission.
+pub const ALL_PERMISSIONS: &[&str] = &[
+    "AuthService/Authenticate",
+    "AuthService/ChangePassword",
+    "AuthService/CreateGroup",
+    "AuthService/CreateUser",
+    "AuthService/GetGroupPermissions",
+    "AuthService/GetGroupsForUser",
+    "AuthService/GetUserPermissions",
+    "AuthService/ListGroups",
+    "AuthService/ListUsers",
+    "AuthService/Logout",
+    "AuthService/ResetUserPassword",
+    "AuthService/SetGroupPermissions",
+    "AuthService/SetGroupsForUser",
+    "AuthService/SetUserPermissions",
+    "PoolService/AddDirectory",
+    "PoolService/AddFile",
+    "PoolService/DeleteFile",
+    "PoolService/FileMetadata",
+    "PoolService/Info",
+    "PoolService/ListDirectory",
+    "PoolService/ReadFile",
+    "PoolService/ReadFileStatus",
+    "PoolService/Scrub",
+    "PoolService/SelectiveScrub",
+];
+
+/// The special permission entry that grants every RPC.
+pub const WILDCARD: &str = "*";
+
+/// Normalizes a comma-separated permissions string: trims whitespace, drops
+/// empty entries, deduplicates (preserving first-seen order), and validates
+/// that every name is either the wildcard or one of `ALL_PERMISSIONS`. The
+/// wildcard grants every RPC and is stored verbatim as "*". Returns the
+/// canonical form for storage; fails naming the first bad token.
+pub fn normalize_permissions(permissions: &str) -> Result<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+
+    for raw in permissions.split(',') {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name == WILDCARD {
+            // The wildcard grants every RPC: it is stored verbatim as "*".
+            return Ok(WILDCARD.to_string());
+        } else if ALL_PERMISSIONS.contains(&name) {
+            if seen.insert(name.to_string()) {
+                out.push(name.to_string());
+            }
+        } else {
+            return Err(anyhow::anyhow!("Unknown permission '{}'", name));
+        }
+    }
+
+    Ok(out.join(","))
+}
+
+/// Sets a user's own permissions string (comma-separated qualified RPC names).
+/// The input is normalized and validated before storage. This does NOT touch
+/// the effective_permissions column — that is recomputed at login time.
+pub fn set_user_permissions(conn: &Connection, username: &str, permissions: &str) -> Result<()> {
+    let normalized = normalize_permissions(permissions)?;
+
     conn.execute(
-        "UPDATE users SET permissions_bitmask = ?1 WHERE username = ?2",
-        (permissions_bitmask as i64, username),
+        "UPDATE users SET permissions = ?1 WHERE username = ?2",
+        (normalized, username),
     )
     .with_context(|| format!("Failed to set permissions for user '{}'", username))?;
 
     Ok(())
 }
 
-/// Gets a user's effective permissions bitmask.
-/// Permissions are OR-masked: a user's effective permissions are his own
-/// bitwise-ORed the permissions of all the groups he belongs to.
-pub fn get_user_permissions(conn: &Connection, username: &str) -> Result<u64> {
-    // Look up the user ID and his own permissions bitmask.
-    let (user_id, own_permissions): (i64, i64) = conn.query_row(
-        "SELECT id, permissions_bitmask FROM users WHERE username = ?1",
+/// Computes a user's effective permissions string: the union of his own
+/// permissions and the permissions of all groups he belongs to. If any part
+/// carries the wildcard, the result is just the wildcard. The union is sorted
+/// for deterministic output.
+pub fn compute_effective_permissions(conn: &Connection, username: &str) -> Result<String> {
+    // Look up the user ID and his own permissions string.
+    let (user_id, own_permissions): (i64, String) = conn.query_row(
+        "SELECT id, permissions FROM users WHERE username = ?1",
         (username,),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .with_context(|| format!("Failed to look up user '{}'", username))?;
 
-    // Query all group permissions bitmask values for this user.
+    // Query all group permissions strings for this user.
     let mut stmt = conn.prepare(
-        "SELECT g.permissions_bitmask FROM user_groups ug JOIN groups g ON g.id = ug.group_id WHERE ug.user_id = ?1",
+        "SELECT g.permissions FROM user_groups ug JOIN groups g ON g.id = ug.group_id WHERE ug.user_id = ?1",
     )
     .with_context(|| format!("Failed to prepare query for user '{}'", username))?;
 
-    let group_permissions: Vec<i64> = stmt
+    let group_permissions: Vec<String> = stmt
         .query_map((user_id,), |row| row.get(0))
         .with_context(|| format!("Failed to query group permissions for user '{}'", username))?
         .collect::<Result<Vec<_>, rusqlite::Error>>()?;
 
-    // OR-mask: user's own permissions bitwise-ORed with all group permissions.
-    let effective = own_permissions as u64;
-    let effective = group_permissions
-        .iter()
-        .fold(effective, |acc, &gp| acc | (gp as u64));
+    // Union of own + all group permission names.
+    let mut set: std::collections::HashSet<String> = own_permissions
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for group_perms in &group_permissions {
+        for name in group_perms.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            set.insert(name.to_string());
+        }
+    }
 
-    Ok(effective)
+    // Wildcard anywhere means everything: report it as the bare "*".
+    if set.contains(WILDCARD) {
+        return Ok(WILDCARD.to_string());
+    }
+
+    let mut sorted: Vec<String> = set.into_iter().collect();
+    sorted.sort();
+    Ok(sorted.join(","))
 }
 
-/// Sets a group's permissions bitmask.
-pub fn set_group_permissions(conn: &Connection, name: &str, permissions_bitmask: u64) -> Result<()> {
+/// Sets a group's permissions string (comma-separated qualified RPC names).
+/// The input is normalized and validated before storage.
+pub fn set_group_permissions(conn: &Connection, name: &str, permissions: &str) -> Result<()> {
+    let normalized = normalize_permissions(permissions)?;
+
     conn.execute(
-        "UPDATE groups SET permissions_bitmask = ?1 WHERE name = ?2",
-        (permissions_bitmask as i64, name),
+        "UPDATE groups SET permissions = ?1 WHERE name = ?2",
+        (normalized, name),
     )
     .with_context(|| format!("Failed to set permissions for group '{}'", name))?;
 
     Ok(())
 }
 
-/// Gets a group's permissions bitmask.
-pub fn get_group_permissions(conn: &Connection, name: &str) -> Result<u64> {
-    let permissions_bitmask: i64 = conn.query_row(
-        "SELECT permissions_bitmask FROM groups WHERE name = ?1",
+/// Gets a group's permissions string.
+pub fn get_group_permissions(conn: &Connection, name: &str) -> Result<String> {
+    let permissions: String = conn.query_row(
+        "SELECT permissions FROM groups WHERE name = ?1",
         (name,),
         |row| row.get(0),
     )
     .with_context(|| format!("Failed to look up group '{}'", name))?;
 
-    Ok(permissions_bitmask as u64)
+    Ok(permissions)
+}
+
+/// Resets a user's password without verifying the old one (admin action).
+/// The new password is hashed with argon2id and stored in the DB.
+pub fn reset_password(conn: &Connection, username: &str, new_password: &str) -> Result<()> {
+    // Verify the user exists so we fail loudly instead of silently no-op'ing.
+    conn.query_row(
+        "SELECT id FROM users WHERE username = ?1",
+        (username,),
+        |row| row.get::<_, i64>(0),
+    )
+    .with_context(|| format!("Failed to look up user '{}'", username))?;
+
+    let new_hash = hash_password(new_password)?;
+    conn.execute(
+        "UPDATE users SET password_hash = ?1 WHERE username = ?2",
+        (new_hash, username),
+    )
+    .with_context(|| format!("Failed to reset password for user '{}'", username))?;
+
+    Ok(())
+}
+
+/// A single user entry: username, own permissions string, and group memberships.
+pub struct UserEntry {
+    pub username: String,
+    pub permissions: String,
+    pub group_names: Vec<String>,
+}
+
+/// Lists all users with their own permissions and the names of the groups each
+/// belongs to. Effective permissions (own + groups union) are not stored — they
+/// are computed on demand via `compute_effective_permissions`.
+pub fn list_users(conn: &Connection) -> Result<Vec<UserEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT username, permissions FROM users ORDER BY username",
+    )?;
+
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+
+    // Group memberships per user (one query per user is fine at this scale).
+    let mut out = Vec::with_capacity(rows.len());
+    for (username, permissions) in rows {
+        let group_names = get_groups_for_user(conn, &username)?;
+        out.push(UserEntry {
+            username,
+            permissions,
+            group_names,
+        });
+    }
+
+    Ok(out)
+}
+
+/// A single group entry: name and permissions string.
+pub struct GroupEntry {
+    pub name: String,
+    pub permissions: String,
+}
+
+/// Lists all groups with their permission strings.
+pub fn list_groups(conn: &Connection) -> Result<Vec<GroupEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, permissions FROM groups ORDER BY name",
+    )?;
+
+    let out: Vec<GroupEntry> = stmt
+        .query_map([], |row| {
+            Ok(GroupEntry {
+                name: row.get(0)?,
+                permissions: row.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, rusqlite::Error>>()?;
+
+    Ok(out)
 }

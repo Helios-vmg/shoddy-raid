@@ -22,7 +22,7 @@ CLI CreateVdisk command,✅,shoddy-raid main.rs CreateVdisk subcommand
 CLI ReadFile command,✅,shoddy-raid main.rs ReadFile subcommand with graceful degradation and per-file all_or_nothing abort
 CLI DeleteFile command,❌,design doc lists delete a file operation but CLI has no DeleteFile subcommand
 CLI selective scrub,❌,design doc lists integrity check on some selection of files but scrub is whole-pool only
-daemon mode,✅,crates/daemon gRPC server on configurable TCP endpoint with TLS; PoolService (Info ReadFile AddFile AddDirectory DeleteFile Scrub FileMetadata ReadFileStatus) + AuthService (users groups OR-masked permissions); SelectiveScrub returns not-implemented; certs via certgen crate set by JSON config
+daemon mode,✅,crates/daemon gRPC server on configurable TCP endpoint with TLS; PoolService (Info ReadFile AddFile AddDirectory DeleteFile Scrub FileMetadata ReadFileStatus) + AuthService (users groups named per-RPC string permissions enforced per session at login time); SelectiveScrub returns not-implemented; certs via certgen crate set by JSON config
 FUSE interface,❌,implement a FUSE interface so the pool can be read by standard file methods
 web,✅,implement a web interface that connects to the daemon
 GUI,❌,implement a cross-platform GUI to interact with the pool
@@ -35,7 +35,7 @@ scenario 3c test,✅,pool_scenarios.rs scenario_3c_all_or_nothing_aborts_and_del
 scenario 4 test,❌,design doc scenario 4 DB corrupted in part not tested
 scenario 5 test,❌,design doc scenario 5 multiple non-overlapping disk damage not tested
 scenario 6 test,❌,design doc scenario 6 multiple overlapping disk damage with superblock marking not tested
-read_errors column usage,❌,schema has read_errors column but code doesn't populate or use it for marking damaged superblocks
+read_errors column usage,❌,schema has read_errors column but code doesn't populate or use it for marking damaged superblocks; web pool-details dialog already reports unusable superblocks (count + IDs) from this column so the stat stays 0 until reads/scrubs start incrementing it
 small file efficiency abstraction,❌,design doc mentions additional abstractions for storing small files efficiently not implemented
 post-write read verification,❌,design doc mentions file may be read again after write to notify user not implemented
 clippy warnings libsraid,❌,3 warnings needless_range_loop chunks_exact immediate deref

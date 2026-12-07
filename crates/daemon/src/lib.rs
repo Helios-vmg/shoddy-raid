@@ -35,6 +35,16 @@ use pb::auth_service_server::{AuthService, AuthServiceServer};
 pub struct DaemonState {
     raid: Arc<tokio::sync::Mutex<LibSRaid>>,
     auth_conn: Arc<tokio::sync::Mutex<rusqlite::Connection>>,
+    /// Active sessions: token -> the user's effective permission set (the union
+    /// of his own permissions and all his groups' permissions), computed once
+    /// at login time. Presence of a token marks an active session; every RPC
+    /// except Authenticate, Logout, and ChangeOwnPassword requires the
+    /// session's set to contain "*" or the qualified name of that RPC.
+    perms: Arc<tokio::sync::RwLock<std::collections::HashMap<String, std::collections::HashSet<String>>>>,
+    /// Active sessions: token -> username owning the session. Used by the
+    /// ungated ChangeOwnPassword RPC to enforce self-only access (the caller
+    /// may only change their own password).
+    owners: Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>,
 }
 
 impl DaemonState {
@@ -59,13 +69,49 @@ impl DaemonState {
         Ok(Self {
             raid: Arc::new(tokio::sync::Mutex::new(raid)),
             auth_conn: Arc::new(tokio::sync::Mutex::new(auth_conn)),
+            perms: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            owners: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         })
+    }
+
+    /// Validates the session token carried in the request metadata AND checks
+    /// that the session's effective permission set (computed at login) grants
+    /// the named RPC. Returns an `unauthenticated` status if the token is
+    /// missing or unknown, and a `permission_denied` status if the session does
+    /// not grant the RPC. Call at the top of every handler except authenticate
+    /// and logout:
+    /// `self.require_permission(request.metadata(), "PoolService/Info").await?;`
+    async fn require_permission(&self, metadata: &tonic::metadata::MetadataMap, rpc_name: &str) -> Result<(), Status> {
+        let value = metadata
+            .get("shoddyraid-session")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .ok_or_else(|| Status::unauthenticated("Missing shoddyraid-session metadata"))?;
+
+        let perms = self.perms.read().await;
+        let set = perms.get(&value).ok_or_else(|| {
+            Status::unauthenticated("Unknown or expired session token")
+        })?;
+
+        if set.contains(auth::WILDCARD) || set.contains(rpc_name) {
+            Ok(())
+        } else {
+            Err(Status::permission_denied(format!("Missing permission {}", rpc_name)))
+        }
     }
 }
 
 /// Joins path components into a single PathBuf (e.g. ["a", "b", "c"] -> "a/b/c").
 fn path_from_components(components: &[&str]) -> std::path::PathBuf {
     components.join("/").into()
+}
+
+/// Generates a random 16-byte hex session token for issue on successful login.
+fn generate_token() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
 /// Implements the PoolService gRPC trait.
@@ -75,8 +121,9 @@ fn path_from_components(components: &[&str]) -> std::path::PathBuf {
 impl PoolService for DaemonState {
     async fn info(
         &self,
-        _request: Request<pb::InfoRequest>,
+        request: Request<pb::InfoRequest>,
     ) -> Result<Response<pb::InfoResult>, Status> {
+        self.require_permission(request.metadata(), "PoolService/Info").await?;
         let mut raid = self.raid.lock().await;
         let info = raid
             .info()
@@ -93,6 +140,51 @@ impl PoolService for DaemonState {
             })
             .collect();
 
+        // Filesystem usage statistics from the pool DB.
+        let total_files: i64 = raid
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM fs WHERE is_dir = 0 AND file_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| Status::internal(format!("Failed to count files: {}", e)))?;
+
+        let stored_file_bytes: i64 = raid
+            .conn()
+            .query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM physical_files",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| Status::internal(format!("Failed to sum file sizes: {}", e)))?;
+
+        let allocated_superblocks: i64 = raid
+            .conn()
+            .query_row(
+                "SELECT COUNT(DISTINCT id) FROM superblocks WHERE physical_file_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| Status::internal(format!("Failed to count allocated superblocks: {}", e)))?;
+
+        let unusable_superblock_ids: Vec<u64> = {
+            let mut stmt = raid
+                .conn()
+                .prepare("SELECT id FROM superblocks WHERE read_errors > 0 ORDER BY id")
+                .map_err(|e| Status::internal(format!("Failed to query unusable superblocks: {}", e)))?;
+            stmt.query_map([], |row| row.get::<_, i64>(0))
+                .map_err(|e| Status::internal(format!("Failed to read unusable superblocks: {}", e)))?
+                .collect::<Result<Vec<_>, rusqlite::Error>>()
+                .map_err(|e| Status::internal(format!("Failed to collect unusable superblocks: {}", e)))?
+                .into_iter()
+                .map(|id| id as u64)
+                .collect()
+        };
+
+        let used_bytes = (allocated_superblocks as u64).saturating_mul(info.logical_superblock_size);
+        let free_bytes = info.usable_pool_bytes.saturating_sub(used_bytes);
+
         Ok(Response::new(pb::InfoResult {
             total_disks: info.total_disks,
             smallest_disk_raw_bytes: info.smallest_disk_raw_bytes,
@@ -104,6 +196,13 @@ impl PoolService for DaemonState {
             raw_superblock_size: info.raw_superblock_size,
             logical_superblock_size: info.logical_superblock_size,
             disks: disks_info,
+            total_files: total_files as u64,
+            stored_file_bytes: stored_file_bytes as u64,
+            allocated_superblocks: allocated_superblocks as u64,
+            used_bytes,
+            free_bytes,
+            unusable_superblocks: unusable_superblock_ids.len() as u64,
+            unusable_superblock_ids,
         }))
     }
 
@@ -111,6 +210,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::ListDirectoryRequest>,
     ) -> Result<Response<pb::ListDirectoryResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/ListDirectory").await?;
         let req = request.into_inner();
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
 
@@ -155,37 +255,60 @@ impl PoolService for DaemonState {
         let entries: Vec<pb::ListDirectoryEntry> = {
             let mut out = Vec::new();
             let mut stmt = tx.prepare(
-                "SELECT name, is_dir, file_id FROM fs WHERE parent = ?1",
+                "SELECT name, is_dir, file_id, all_or_nothing FROM fs WHERE parent = ?1",
             )
             .map_err(|e| Status::internal(format!("Failed to prepare list query: {}", e)))?;
 
             let iter = stmt.query_map((current_id,), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
             })
             .map_err(|e| Status::internal(format!("Failed to query directory entries: {}", e)))?;
 
             for entry in iter {
-                let (name, is_dir, file_id) = entry
+                let (name, is_dir, file_id, all_or_nothing) = entry
                     .map_err(|e| Status::internal(format!("Failed to read entry: {}", e)))?;
 
-                let (file_size, stored_hash) = match file_id {
-                    Some(fid) => {
-                        let (size, hash): (i64, String) = tx.query_row(
-                            "SELECT pf.size, pf.hash FROM physical_files pf WHERE pf.id = ?1",
-                            (fid,),
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .map_err(|e| Status::internal(format!("Failed to look up file metadata: {}", e)))?;
-                        (size as u64, hash)
-                    }
-                    None => (0u64, String::new()),
-                };
+                // File metadata (size, hash, superblocks) only exists for files.
+                let mut file_size = 0u64;
+                let mut stored_hash = String::new();
+                let mut superblock_ids: Vec<u64> = Vec::new();
+                if let Some(fid) = file_id {
+                    let (size, hash): (i64, String) = tx.query_row(
+                        "SELECT pf.size, pf.hash FROM physical_files pf WHERE pf.id = ?1",
+                        (fid,),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|e| Status::internal(format!("Failed to look up file metadata: {}", e)))?;
+                    file_size = size as u64;
+                    stored_hash = hash;
+
+                    let mut sb_stmt = tx.prepare(
+                        "SELECT s.id FROM superblocks s WHERE s.physical_file_id = ?1 ORDER BY s.file_order",
+                    )
+                    .map_err(|e| Status::internal(format!("Failed to prepare superblock query: {}", e)))?;
+                    superblock_ids = sb_stmt
+                        .query_map((fid,), |row| row.get::<_, i64>(0))
+                        .map_err(|e| Status::internal(format!("Failed to query file superblocks: {}", e)))?
+                        .collect::<Result<Vec<_>, rusqlite::Error>>()
+                        .map_err(|e| Status::internal(format!("Failed to collect file superblocks: {}", e)))?
+                        .into_iter()
+                        .map(|id| id as u64)
+                        .collect();
+                }
 
                 out.push(pb::ListDirectoryEntry {
                     name,
                     is_dir: is_dir != 0,
                     file_size,
                     stored_hash,
+                    all_or_nothing: all_or_nothing != 0,
+                    superblock_count: superblock_ids.len() as u64,
+                    superblock_ids,
                 });
             }
             out
@@ -202,6 +325,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::ReadFileRequest>,
     ) -> Result<Response<Self::ReadFileStream>, Status> {
+        self.require_permission(request.metadata(), "PoolService/ReadFile").await?;
         let req = request.into_inner();
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
         let dst_path = path_from_components(&path_components);
@@ -250,6 +374,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::AddFileRequest>,
     ) -> Result<Response<pb::AddFileResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/AddFile").await?;
         let req = request.into_inner();
         let source_path = std::path::PathBuf::from(&req.source_path);
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
@@ -267,6 +392,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::AddDirectoryRequest>,
     ) -> Result<Response<pb::AddDirectoryResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/AddDirectory").await?;
         let req = request.into_inner();
         let source_path = std::path::PathBuf::from(&req.source_path);
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
@@ -284,6 +410,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::DeleteFileRequest>,
     ) -> Result<Response<pb::DeleteFileResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/DeleteFile").await?;
         let req = request.into_inner();
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
 
@@ -317,6 +444,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::ScrubRequest>,
     ) -> Result<Response<pb::ScrubResult>, Status> {
+        self.require_permission(request.metadata(), "PoolService/Scrub").await?;
         let req = request.into_inner();
         let mut raid = self.raid.lock().await;
         let result = raid
@@ -340,8 +468,9 @@ impl PoolService for DaemonState {
 
     async fn selective_scrub(
         &self,
-        _request: Request<pb::SelectiveScrubRequest>,
+        request: Request<pb::SelectiveScrubRequest>,
     ) -> Result<Response<pb::ScrubResult>, Status> {
+        self.require_permission(request.metadata(), "PoolService/SelectiveScrub").await?;
         Err(Status::unimplemented("not implemented"))
     }
 
@@ -349,6 +478,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::FileMetadataRequest>,
     ) -> Result<Response<pb::FileMetadataResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/FileMetadata").await?;
         let req = request.into_inner();
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
         let dst_path = path_from_components(&path_components);
@@ -392,6 +522,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::ReadFileStatusRequest>,
     ) -> Result<Response<pb::ReadFileStatusResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/ReadFileStatus").await?;
         let req = request.into_inner();
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
         let dst_path = path_from_components(&path_components);
@@ -440,6 +571,7 @@ impl AuthService for DaemonState {
         &self,
         request: Request<pb::CreateUserRequest>,
     ) -> Result<Response<pb::CreateUserResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/CreateUser").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
         auth::create_user(&conn, &req.username, &req.password)
@@ -451,6 +583,9 @@ impl AuthService for DaemonState {
         &self,
         request: Request<pb::ChangePasswordRequest>,
     ) -> Result<Response<pb::ChangePasswordResponse>, Status> {
+        // Gated admin operation: may target ANY user (not just the caller), so
+        // it requires the AuthService/ChangePassword permission grant.
+        self.require_permission(request.metadata(), "AuthService/ChangePassword").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
         auth::change_password(&conn, &req.username, &req.old_password, &req.new_password)
@@ -458,10 +593,42 @@ impl AuthService for DaemonState {
         Ok(Response::new(pb::ChangePasswordResponse {}))
     }
 
+    async fn change_own_password(
+        &self,
+        request: Request<pb::ChangeOwnPasswordRequest>,
+    ) -> Result<Response<pb::ChangeOwnPasswordResponse>, Status> {
+        // Always permissible for any authenticated session — no permission
+        // grant is needed (or possible). But it is strictly self-only: the
+        // username must match the owner of the presenting session token.
+        let value = request.metadata()
+            .get("shoddyraid-session")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+            .ok_or_else(|| Status::unauthenticated("Missing shoddyraid-session metadata"))?;
+
+        let owners = self.owners.read().await;
+        let owner = owners.get(&value)
+            .ok_or_else(|| Status::unauthenticated("Unknown or expired session token"))?;
+
+        let req = request.into_inner();
+
+        if req.username != *owner {
+            return Err(Status::permission_denied(
+                "ChangeOwnPassword may only change the caller's own password",
+            ));
+        }
+
+        let conn = self.auth_conn.lock().await;
+        auth::change_password(&conn, &req.username, &req.old_password, &req.new_password)
+            .map_err(|e| Status::internal(format!("Failed to change password: {}", e)))?;
+        Ok(Response::new(pb::ChangeOwnPasswordResponse {}))
+    }
+
     async fn create_group(
         &self,
         request: Request<pb::CreateGroupRequest>,
     ) -> Result<Response<pb::CreateGroupResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/CreateGroup").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
         auth::create_group(&conn, &req.name)
@@ -473,6 +640,7 @@ impl AuthService for DaemonState {
         &self,
         request: Request<pb::SetGroupsForUserRequest>,
     ) -> Result<Response<pb::SetGroupsForUserResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/SetGroupsForUser").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
         auth::set_groups_for_user(&conn, &req.username, &req.group_names)
@@ -484,6 +652,7 @@ impl AuthService for DaemonState {
         &self,
         request: Request<pb::GetGroupsForUserRequest>,
     ) -> Result<Response<pb::GetGroupsForUserResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/GetGroupsForUser").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
         let group_names = auth::get_groups_for_user(&conn, &req.username)
@@ -495,9 +664,10 @@ impl AuthService for DaemonState {
         &self,
         request: Request<pb::SetUserPermissionsRequest>,
     ) -> Result<Response<pb::SetUserPermissionsResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/SetUserPermissions").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
-        auth::set_user_permissions(&conn, &req.username, req.permissions_bitmask)
+        auth::set_user_permissions(&conn, &req.username, &req.permissions)
             .map_err(|e| Status::internal(format!("Failed to set user permissions: {}", e)))?;
         Ok(Response::new(pb::SetUserPermissionsResponse {}))
     }
@@ -506,12 +676,15 @@ impl AuthService for DaemonState {
         &self,
         request: Request<pb::GetUserPermissionsRequest>,
     ) -> Result<Response<pb::GetUserPermissionsResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/GetUserPermissions").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
-        let effective_permissions = auth::get_user_permissions(&conn, &req.username)
+        // Effective permissions are the union of the user's own permissions and
+        // all his groups' permissions, computed on demand (not stored).
+        let effective_permissions = auth::compute_effective_permissions(&conn, &req.username)
             .map_err(|e| Status::internal(format!("Failed to get user permissions: {}", e)))?;
         Ok(Response::new(pb::GetUserPermissionsResponse {
-            effective_permissions_bitmask: effective_permissions,
+            effective_permissions,
         }))
     }
 
@@ -519,9 +692,10 @@ impl AuthService for DaemonState {
         &self,
         request: Request<pb::SetGroupPermissionsRequest>,
     ) -> Result<Response<pb::SetGroupPermissionsResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/SetGroupPermissions").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
-        auth::set_group_permissions(&conn, &req.name, req.permissions_bitmask)
+        auth::set_group_permissions(&conn, &req.name, &req.permissions)
             .map_err(|e| Status::internal(format!("Failed to set group permissions: {}", e)))?;
         Ok(Response::new(pb::SetGroupPermissionsResponse {}))
     }
@@ -530,11 +704,12 @@ impl AuthService for DaemonState {
         &self,
         request: Request<pb::GetGroupPermissionsRequest>,
     ) -> Result<Response<pb::GetGroupPermissionsResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/GetGroupPermissions").await?;
         let req = request.into_inner();
         let conn = self.auth_conn.lock().await;
-        let permissions_bitmask = auth::get_group_permissions(&conn, &req.name)
+        let permissions = auth::get_group_permissions(&conn, &req.name)
             .map_err(|e| Status::internal(format!("Failed to get group permissions: {}", e)))?;
-        Ok(Response::new(pb::GetGroupPermissionsResponse { permissions_bitmask }))
+        Ok(Response::new(pb::GetGroupPermissionsResponse { permissions }))
     }
 
     async fn authenticate(
@@ -548,7 +723,108 @@ impl AuthService for DaemonState {
         if !verified {
             return Err(Status::permission_denied("Password does not match"));
         }
-        Ok(Response::new(pb::AuthenticateResponse {}))
+
+        // Compute the user's effective permissions (union of his own and all
+        // his groups' permissions) at login time. This is the set enforced on
+        // every subsequent RPC for this session; it is NOT stored in the DB.
+        let effective = auth::compute_effective_permissions(&conn, &req.username)
+            .map_err(|e| Status::internal(format!("Failed to compute effective permissions: {}", e)))?;
+        let perm_set: std::collections::HashSet<String> = if effective.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            effective.split(',').map(|s| s.to_string()).collect()
+        };
+
+        // Issue a session token and remember its permission set for later
+        // validation.
+        let token = generate_token();
+        let mut perms = self.perms.write().await;
+        perms.insert(token.clone(), perm_set);
+        // Remember who owns the session: ChangeOwnPassword is ungated but
+        // self-only, and resolves the owner from this map.
+        self.owners.write().await.insert(token.clone(), req.username.clone());
+
+        Ok(Response::new(pb::AuthenticateResponse { token }))
+    }
+
+    async fn logout(
+        &self,
+        request: Request<pb::LogoutRequest>,
+    ) -> Result<Response<pb::LogoutResponse>, Status> {
+        let req = request.into_inner();
+        if !req.token.is_empty() {
+            // Drop the session (its permission set and owner go with it).
+            self.perms.write().await.remove(&req.token);
+            self.owners.write().await.remove(&req.token);
+        }
+        Ok(Response::new(pb::LogoutResponse {}))
+    }
+
+    async fn list_users(
+        &self,
+        request: Request<pb::ListUsersRequest>,
+    ) -> Result<Response<pb::ListUsersResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/ListUsers").await?;
+        let conn = self.auth_conn.lock().await;
+        let users = auth::list_users(&conn)
+            .map_err(|e| Status::internal(format!("Failed to list users: {}", e)))?;
+
+        let entries: Vec<pb::UserEntry> = users
+            .into_iter()
+            .map(|u| pb::UserEntry {
+                username: u.username,
+                permissions: u.permissions,
+                group_names: u.group_names,
+            })
+            .collect();
+
+        Ok(Response::new(pb::ListUsersResponse { users: entries }))
+    }
+
+    async fn list_groups(
+        &self,
+        request: Request<pb::ListGroupsRequest>,
+    ) -> Result<Response<pb::ListGroupsResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/ListGroups").await?;
+        let conn = self.auth_conn.lock().await;
+        let groups = auth::list_groups(&conn)
+            .map_err(|e| Status::internal(format!("Failed to list groups: {}", e)))?;
+
+        let entries: Vec<pb::GroupEntry> = groups
+            .into_iter()
+            .map(|g| pb::GroupEntry {
+                name: g.name,
+                permissions: g.permissions,
+            })
+            .collect();
+
+        Ok(Response::new(pb::ListGroupsResponse { groups: entries }))
+    }
+
+    async fn reset_user_password(
+        &self,
+        request: Request<pb::ResetUserPasswordRequest>,
+    ) -> Result<Response<pb::ResetUserPasswordResponse>, Status> {
+        self.require_permission(request.metadata(), "AuthService/ResetUserPassword").await?;
+        let req = request.into_inner();
+        let conn = self.auth_conn.lock().await;
+        auth::reset_password(&conn, &req.username, &req.new_password)
+            .map_err(|e| Status::internal(format!("Failed to reset password: {}", e)))?;
+        Ok(Response::new(pb::ResetUserPasswordResponse {}))
+    }
+
+    async fn list_permissions(
+        &self,
+        _request: Request<pb::ListPermissionsRequest>,
+    ) -> Result<Response<pb::ListPermissionsResponse>, Status> {
+        // No permission check required: this only exposes the canonical name
+        // list (no user data), and it must be callable by any authenticated
+        // session so clients can render their permission pickers.
+        let mut permissions = vec![auth::WILDCARD.to_string()];
+        for name in auth::ALL_PERMISSIONS {
+            permissions.push(name.to_string());
+        }
+        Ok(Response::new(pb::ListPermissionsResponse { permissions }))
     }
 }
 

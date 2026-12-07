@@ -260,6 +260,67 @@ proto.shoddyraid.AuthServicePromiseClient.prototype.changePassword =
 /**
  * @const
  * @type {!grpc.web.MethodDescriptor<
+ *   !proto.shoddyraid.ChangeOwnPasswordRequest,
+ *   !proto.shoddyraid.ChangeOwnPasswordResponse>}
+ */
+const methodDescriptor_AuthService_ChangeOwnPassword = new grpc.web.MethodDescriptor(
+  '/shoddyraid.AuthService/ChangeOwnPassword',
+  grpc.web.MethodType.UNARY,
+  proto.shoddyraid.ChangeOwnPasswordRequest,
+  proto.shoddyraid.ChangeOwnPasswordResponse,
+  /**
+   * @param {!proto.shoddyraid.ChangeOwnPasswordRequest} request
+   * @return {!Uint8Array}
+   */
+  function(request) {
+    return request.serializeBinary();
+  },
+  proto.shoddyraid.ChangeOwnPasswordResponse.deserializeBinary
+);
+
+
+/**
+ * @param {!proto.shoddyraid.ChangeOwnPasswordRequest} request The
+ *     request proto
+ * @param {?Object<string, string>} metadata User defined
+ *     call metadata
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.ChangeOwnPasswordResponse)}
+ *     callback The callback function(error, response)
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.ChangeOwnPasswordResponse>|undefined}
+ *     The XHR Node Readable Stream
+ */
+proto.shoddyraid.AuthServiceClient.prototype.changeOwnPassword =
+    function(request, metadata, callback) {
+  return this.client_.rpcCall(this.hostname_ +
+      '/shoddyraid.AuthService/ChangeOwnPassword',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ChangeOwnPassword,
+      callback);
+};
+
+
+/**
+ * @param {!proto.shoddyraid.ChangeOwnPasswordRequest} request The
+ *     request proto
+ * @param {?Object<string, string>=} metadata User defined
+ *     call metadata
+ * @return {!Promise<!proto.shoddyraid.ChangeOwnPasswordResponse>}
+ *     Promise that resolves to the response
+ */
+proto.shoddyraid.AuthServicePromiseClient.prototype.changeOwnPassword =
+    function(request, metadata) {
+  return this.client_.unaryCall(this.hostname_ +
+      '/shoddyraid.AuthService/ChangeOwnPassword',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ChangeOwnPassword);
+};
+
+
+/**
+ * @const
+ * @type {!grpc.web.MethodDescriptor<
  *   !proto.shoddyraid.CreateGroupRequest,
  *   !proto.shoddyraid.CreateGroupResponse>}
  */
@@ -681,6 +742,311 @@ proto.shoddyraid.AuthServicePromiseClient.prototype.getGroupPermissions =
       request,
       metadata || {},
       methodDescriptor_AuthService_GetGroupPermissions);
+};
+
+
+/**
+ * @const
+ * @type {!grpc.web.MethodDescriptor<
+ *   !proto.shoddyraid.LogoutRequest,
+ *   !proto.shoddyraid.LogoutResponse>}
+ */
+const methodDescriptor_AuthService_Logout = new grpc.web.MethodDescriptor(
+  '/shoddyraid.AuthService/Logout',
+  grpc.web.MethodType.UNARY,
+  proto.shoddyraid.LogoutRequest,
+  proto.shoddyraid.LogoutResponse,
+  /**
+   * @param {!proto.shoddyraid.LogoutRequest} request
+   * @return {!Uint8Array}
+   */
+  function(request) {
+    return request.serializeBinary();
+  },
+  proto.shoddyraid.LogoutResponse.deserializeBinary
+);
+
+
+/**
+ * @param {!proto.shoddyraid.LogoutRequest} request The
+ *     request proto
+ * @param {?Object<string, string>} metadata User defined
+ *     call metadata
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.LogoutResponse)}
+ *     callback The callback function(error, response)
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.LogoutResponse>|undefined}
+ *     The XHR Node Readable Stream
+ */
+proto.shoddyraid.AuthServiceClient.prototype.logout =
+    function(request, metadata, callback) {
+  return this.client_.rpcCall(this.hostname_ +
+      '/shoddyraid.AuthService/Logout',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_Logout,
+      callback);
+};
+
+
+/**
+ * @param {!proto.shoddyraid.LogoutRequest} request The
+ *     request proto
+ * @param {?Object<string, string>=} metadata User defined
+ *     call metadata
+ * @return {!Promise<!proto.shoddyraid.LogoutResponse>}
+ *     Promise that resolves to the response
+ */
+proto.shoddyraid.AuthServicePromiseClient.prototype.logout =
+    function(request, metadata) {
+  return this.client_.unaryCall(this.hostname_ +
+      '/shoddyraid.AuthService/Logout',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_Logout);
+};
+
+
+/**
+ * @const
+ * @type {!grpc.web.MethodDescriptor<
+ *   !proto.shoddyraid.ListUsersRequest,
+ *   !proto.shoddyraid.ListUsersResponse>}
+ */
+const methodDescriptor_AuthService_ListUsers = new grpc.web.MethodDescriptor(
+  '/shoddyraid.AuthService/ListUsers',
+  grpc.web.MethodType.UNARY,
+  proto.shoddyraid.ListUsersRequest,
+  proto.shoddyraid.ListUsersResponse,
+  /**
+   * @param {!proto.shoddyraid.ListUsersRequest} request
+   * @return {!Uint8Array}
+   */
+  function(request) {
+    return request.serializeBinary();
+  },
+  proto.shoddyraid.ListUsersResponse.deserializeBinary
+);
+
+
+/**
+ * @param {!proto.shoddyraid.ListUsersRequest} request The
+ *     request proto
+ * @param {?Object<string, string>} metadata User defined
+ *     call metadata
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.ListUsersResponse)}
+ *     callback The callback function(error, response)
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.ListUsersResponse>|undefined}
+ *     The XHR Node Readable Stream
+ */
+proto.shoddyraid.AuthServiceClient.prototype.listUsers =
+    function(request, metadata, callback) {
+  return this.client_.rpcCall(this.hostname_ +
+      '/shoddyraid.AuthService/ListUsers',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ListUsers,
+      callback);
+};
+
+
+/**
+ * @param {!proto.shoddyraid.ListUsersRequest} request The
+ *     request proto
+ * @param {?Object<string, string>=} metadata User defined
+ *     call metadata
+ * @return {!Promise<!proto.shoddyraid.ListUsersResponse>}
+ *     Promise that resolves to the response
+ */
+proto.shoddyraid.AuthServicePromiseClient.prototype.listUsers =
+    function(request, metadata) {
+  return this.client_.unaryCall(this.hostname_ +
+      '/shoddyraid.AuthService/ListUsers',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ListUsers);
+};
+
+
+/**
+ * @const
+ * @type {!grpc.web.MethodDescriptor<
+ *   !proto.shoddyraid.ListGroupsRequest,
+ *   !proto.shoddyraid.ListGroupsResponse>}
+ */
+const methodDescriptor_AuthService_ListGroups = new grpc.web.MethodDescriptor(
+  '/shoddyraid.AuthService/ListGroups',
+  grpc.web.MethodType.UNARY,
+  proto.shoddyraid.ListGroupsRequest,
+  proto.shoddyraid.ListGroupsResponse,
+  /**
+   * @param {!proto.shoddyraid.ListGroupsRequest} request
+   * @return {!Uint8Array}
+   */
+  function(request) {
+    return request.serializeBinary();
+  },
+  proto.shoddyraid.ListGroupsResponse.deserializeBinary
+);
+
+
+/**
+ * @param {!proto.shoddyraid.ListGroupsRequest} request The
+ *     request proto
+ * @param {?Object<string, string>} metadata User defined
+ *     call metadata
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.ListGroupsResponse)}
+ *     callback The callback function(error, response)
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.ListGroupsResponse>|undefined}
+ *     The XHR Node Readable Stream
+ */
+proto.shoddyraid.AuthServiceClient.prototype.listGroups =
+    function(request, metadata, callback) {
+  return this.client_.rpcCall(this.hostname_ +
+      '/shoddyraid.AuthService/ListGroups',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ListGroups,
+      callback);
+};
+
+
+/**
+ * @param {!proto.shoddyraid.ListGroupsRequest} request The
+ *     request proto
+ * @param {?Object<string, string>=} metadata User defined
+ *     call metadata
+ * @return {!Promise<!proto.shoddyraid.ListGroupsResponse>}
+ *     Promise that resolves to the response
+ */
+proto.shoddyraid.AuthServicePromiseClient.prototype.listGroups =
+    function(request, metadata) {
+  return this.client_.unaryCall(this.hostname_ +
+      '/shoddyraid.AuthService/ListGroups',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ListGroups);
+};
+
+
+/**
+ * @const
+ * @type {!grpc.web.MethodDescriptor<
+ *   !proto.shoddyraid.ResetUserPasswordRequest,
+ *   !proto.shoddyraid.ResetUserPasswordResponse>}
+ */
+const methodDescriptor_AuthService_ResetUserPassword = new grpc.web.MethodDescriptor(
+  '/shoddyraid.AuthService/ResetUserPassword',
+  grpc.web.MethodType.UNARY,
+  proto.shoddyraid.ResetUserPasswordRequest,
+  proto.shoddyraid.ResetUserPasswordResponse,
+  /**
+   * @param {!proto.shoddyraid.ResetUserPasswordRequest} request
+   * @return {!Uint8Array}
+   */
+  function(request) {
+    return request.serializeBinary();
+  },
+  proto.shoddyraid.ResetUserPasswordResponse.deserializeBinary
+);
+
+
+/**
+ * @param {!proto.shoddyraid.ResetUserPasswordRequest} request The
+ *     request proto
+ * @param {?Object<string, string>} metadata User defined
+ *     call metadata
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.ResetUserPasswordResponse)}
+ *     callback The callback function(error, response)
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.ResetUserPasswordResponse>|undefined}
+ *     The XHR Node Readable Stream
+ */
+proto.shoddyraid.AuthServiceClient.prototype.resetUserPassword =
+    function(request, metadata, callback) {
+  return this.client_.rpcCall(this.hostname_ +
+      '/shoddyraid.AuthService/ResetUserPassword',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ResetUserPassword,
+      callback);
+};
+
+
+/**
+ * @param {!proto.shoddyraid.ResetUserPasswordRequest} request The
+ *     request proto
+ * @param {?Object<string, string>=} metadata User defined
+ *     call metadata
+ * @return {!Promise<!proto.shoddyraid.ResetUserPasswordResponse>}
+ *     Promise that resolves to the response
+ */
+proto.shoddyraid.AuthServicePromiseClient.prototype.resetUserPassword =
+    function(request, metadata) {
+  return this.client_.unaryCall(this.hostname_ +
+      '/shoddyraid.AuthService/ResetUserPassword',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ResetUserPassword);
+};
+
+
+/**
+ * @const
+ * @type {!grpc.web.MethodDescriptor<
+ *   !proto.shoddyraid.ListPermissionsRequest,
+ *   !proto.shoddyraid.ListPermissionsResponse>}
+ */
+const methodDescriptor_AuthService_ListPermissions = new grpc.web.MethodDescriptor(
+  '/shoddyraid.AuthService/ListPermissions',
+  grpc.web.MethodType.UNARY,
+  proto.shoddyraid.ListPermissionsRequest,
+  proto.shoddyraid.ListPermissionsResponse,
+  /**
+   * @param {!proto.shoddyraid.ListPermissionsRequest} request
+   * @return {!Uint8Array}
+   */
+  function(request) {
+    return request.serializeBinary();
+  },
+  proto.shoddyraid.ListPermissionsResponse.deserializeBinary
+);
+
+
+/**
+ * @param {!proto.shoddyraid.ListPermissionsRequest} request The
+ *     request proto
+ * @param {?Object<string, string>} metadata User defined
+ *     call metadata
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.ListPermissionsResponse)}
+ *     callback The callback function(error, response)
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.ListPermissionsResponse>|undefined}
+ *     The XHR Node Readable Stream
+ */
+proto.shoddyraid.AuthServiceClient.prototype.listPermissions =
+    function(request, metadata, callback) {
+  return this.client_.rpcCall(this.hostname_ +
+      '/shoddyraid.AuthService/ListPermissions',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ListPermissions,
+      callback);
+};
+
+
+/**
+ * @param {!proto.shoddyraid.ListPermissionsRequest} request The
+ *     request proto
+ * @param {?Object<string, string>=} metadata User defined
+ *     call metadata
+ * @return {!Promise<!proto.shoddyraid.ListPermissionsResponse>}
+ *     Promise that resolves to the response
+ */
+proto.shoddyraid.AuthServicePromiseClient.prototype.listPermissions =
+    function(request, metadata) {
+  return this.client_.unaryCall(this.hostname_ +
+      '/shoddyraid.AuthService/ListPermissions',
+      request,
+      metadata || {},
+      methodDescriptor_AuthService_ListPermissions);
 };
 
 

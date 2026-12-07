@@ -3,130 +3,195 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>shoddy-raid web interface</title>
+    <title>shoddy-raid</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <div id="app">
+    <!-- Top bar: pool details (left) + user menu (right). Hidden until logged in. -->
+    <header id="topbar" class="hidden">
+        <button id="pool-details-btn" title="Show detailed information about the pool">Pool details</button>
+        <div id="user-menu-wrap">
+            <button id="user-btn" title="Account menu"></button>
+            <ul id="user-menu" class="dropdown hidden">
+                <li data-action="change-password">Change password</li>
+                <li data-action="admin-tools">Admin tools</li>
+                <li data-action="logout">Log out</li>
+            </ul>
+        </div>
+    </header>
+
+    <main id="app">
         <!-- Login screen -->
-        <section id="login-screen">
+        <section id="login-screen" class="card">
             <h2>Login</h2>
             <form id="login-form">
                 <label for="login-username">Username:</label>
-                <input type="text" id="login-username" name="username" required>
+                <input type="text" id="login-username" name="username" required autocomplete="username">
                 <label for="login-password">Password:</label>
-                <input type="password" id="login-password" name="password" required>
+                <input type="password" id="login-password" name="password" required autocomplete="current-password">
                 <button type="submit">Login</button>
             </form>
-            <div id="login-status"></div>
+            <div id="login-status" class="status"></div>
         </section>
 
-        <!-- User and group management -->
-        <section id="auth-management" style="display:none;">
-            <h2>User & Group Management</h2>
-            <div id="auth-panel">
-                <h3>Create User</h3>
-                <form id="create-user-form">
-                    <input type="text" id="create-user-username" placeholder="username">
-                    <input type="password" id="create-user-password" placeholder="password">
-                    <button type="submit">Create User</button>
-                </form>
-                <div id="create-user-status"></div>
+        <!-- File browser view -->
+        <section id="browser-view" class="hidden">
+            <nav id="breadcrumb" aria-label="Path"></nav>
+            <table id="dir-table">
+                <thead>
+                    <tr>
+                        <th class="col-icon"></th>
+                        <th>Name</th>
+                        <th class="num">Size</th>
+                        <th>BLAKE3</th>
+                        <th>All-or-nothing</th>
+                        <th class="num">Superblocks</th>
+                    </tr>
+                </thead>
+                <tbody id="dir-tbody"></tbody>
+            </table>
+            <div id="browse-status" class="status"></div>
+        </section>
 
-                <h3>Create Group</h3>
-                <form id="create-group-form">
-                    <input type="text" id="create-group-name" placeholder="group name">
-                    <button type="submit">Create Group</button>
-                </form>
-                <div id="create-group-status"></div>
+        <!-- Admin view -->
+        <section id="admin-view" class="hidden">
+            <div class="view-header">
+                <h2>Administration</h2>
+                <button id="exit-admin-btn" title="Return to the file browser">&larr; Exit admin tools</button>
+            </div>
 
-                <h3>Set Groups for User</h3>
-                <form id="set-groups-form">
-                    <input type="text" id="set-groups-username" placeholder="username">
-                    <input type="text" id="set-groups-groupnames" placeholder="group names (comma-separated)">
-                    <button type="submit">Set Groups</button>
-                </form>
-                <div id="set-groups-status"></div>
+            <div class="card">
+                <h3>Users</h3>
+                <ul id="users-list" class="admin-list"></ul>
+                <div id="users-status" class="status"></div>
 
-                <h3>Get Groups for User</h3>
-                <form id="get-groups-form">
-                    <input type="text" id="get-groups-username" placeholder="username">
-                    <button type="submit">Get Groups</button>
+                <form id="create-user-form" class="inline-form">
+                    <label for="create-user-username">New user:</label>
+                    <input type="text" id="create-user-username" placeholder="username" required>
+                    <label for="create-user-password">Password:</label>
+                    <input type="password" id="create-user-password" placeholder="password" required>
+                    <button type="submit">Create user</button>
                 </form>
-                <div id="get-groups-status"></div>
+            </div>
 
-                <h3>Set User Permissions</h3>
-                <form id="set-user-perms-form">
-                    <input type="text" id="set-user-perms-username" placeholder="username">
-                    <input type="number" id="set-user-perms-bitmask" placeholder="permissions bitmask">
-                    <button type="submit">Set Permissions</button>
-                </form>
-                <div id="set-user-perms-status"></div>
+            <div class="card">
+                <h3>Groups</h3>
+                <ul id="groups-list" class="admin-list"></ul>
+                <div id="groups-status" class="status"></div>
 
-                <h3>Get User Permissions</h3>
-                <form id="get-user-perms-form">
-                    <input type="text" id="get-user-perms-username" placeholder="username">
-                    <button type="submit">Get Permissions</button>
+                <form id="create-group-form" class="inline-form">
+                    <label for="create-group-name">New group:</label>
+                    <input type="text" id="create-group-name" placeholder="group name" required>
+                    <button type="submit">Create group</button>
                 </form>
-                <div id="get-user-perms-status"></div>
+            </div>
 
-                <h3>Change Password</h3>
-                <form id="change-password-form">
-                    <input type="text" id="change-password-username" placeholder="username">
-                    <input type="password" id="change-password-old" placeholder="old password">
-                    <input type="password" id="change-password-new" placeholder="new password">
-                    <button type="submit">Change Password</button>
-                </form>
-                <div id="change-password-status"></div>
+            <p class="hint">Permissions are qualified RPC names (e.g. <code>PoolService/ReadFile</code>, <code>AuthService/ListUsers</code>); checking <code>*</code> grants every RPC and is stored as a bare <code>*</code>. A user's effective permissions are the union of their own and all their groups' — computed at login time and enforced on every call; changes apply when the affected user logs in again.</p>
+        </section>
 
-                <h3>Set Group Permissions</h3>
-                <form id="set-group-perms-form">
-                    <input type="text" id="set-group-perms-name" placeholder="group name">
-                    <input type="number" id="set-group-perms-bitmask" placeholder="permissions bitmask">
-                    <button type="submit">Set Group Permissions</button>
-                </form>
-                <div id="set-group-perms-status"></div>
+        <!-- User detail view -->
+        <section id="admin-user-detail" class="hidden">
+            <div class="view-header">
+                <h2 id="user-detail-title">Edit user</h2>
+                <button id="user-detail-back-btn" title="Return to the admin list">&larr; Back</button>
+            </div>
 
-                <h3>Get Group Permissions</h3>
-                <form id="get-group-perms-form">
-                    <input type="text" id="get-group-perms-name" placeholder="group name">
-                    <button type="submit">Get Group Permissions</button>
-                </form>
-                <div id="get-group-perms-status"></div>
+            <div class="card">
+                <h3>Group membership</h3>
+                <div id="user-membership-box"></div>
+            </div>
+
+            <div class="card">
+                <h3>Own permissions</h3>
+                <p class="hint">These are the user's own grants only. Effective permissions (own + groups) are computed at login and never stored.</p>
+                <div id="user-perms-box"></div>
+            </div>
+
+            <div id="user-detail-status" class="status"></div>
+            <div class="detail-actions">
+                <button id="user-detail-save-btn">Save</button>
+                <button id="user-detail-cancel-btn">Cancel</button>
             </div>
         </section>
 
-        <!-- Pool browsing -->
-        <section id="pool-browsing" style="display:none;">
-            <h2>Pool Browsing</h2>
-            <div id="pool-panel">
-                <h3>Pool Info</h3>
-                <button id="pool-info-btn">Get Pool Info</button>
-                <div id="pool-info-status"></div>
+        <!-- Group detail view -->
+        <section id="admin-group-detail" class="hidden">
+            <div class="view-header">
+                <h2 id="group-detail-title">Edit group</h2>
+                <button id="group-detail-back-btn" title="Return to the admin list">&larr; Back</button>
+            </div>
 
-                <h3>Directory Tree</h3>
-                <input type="text" id="browse-path" placeholder="path (e.g. a/b)">
-                <button id="browse-btn">List Directory</button>
-                <div id="browse-status"></div>
-                <div id="browse-tree"></div>
+            <div class="card">
+                <h3>Group permissions</h3>
+                <p class="hint">Members of this group inherit these grants on top of their own.</p>
+                <div id="group-perms-box"></div>
+            </div>
 
-                <h3>File Metadata</h3>
-                <input type="text" id="metadata-path" placeholder="path">
-                <button id="metadata-btn">Get File Metadata</button>
-                <div id="metadata-status"></div>
-
-                <h3>Read File Status</h3>
-                <input type="text" id="status-path" placeholder="path">
-                <button id="status-btn">Get Read File Status</button>
-                <div id="status-result"></div>
-
-                <h3>Download File</h3>
-                <input type="text" id="download-path" placeholder="path">
-                <button id="download-btn">Download File</button>
-                <div id="download-status"></div>
+            <div id="group-detail-status" class="status"></div>
+            <div class="detail-actions">
+                <button id="group-detail-save-btn">Save</button>
+                <button id="group-detail-cancel-btn">Cancel</button>
             </div>
         </section>
+    </main>
+
+    <!-- Change password dialog -->
+    <div id="change-password-overlay" class="dialog-overlay hidden">
+        <div class="dialog card">
+            <h3>Change password</h3>
+            <form id="change-password-form">
+                <label for="cp-old">Current password:</label>
+                <input type="password" id="cp-old" required autocomplete="current-password">
+                <label for="cp-new">New password:</label>
+                <input type="password" id="cp-new" required autocomplete="new-password">
+                <label for="cp-confirm">Confirm new password:</label>
+                <input type="password" id="cp-confirm" required autocomplete="new-password">
+                <div class="dialog-actions">
+                    <button type="submit">Change password</button>
+                    <button type="button" data-close-dialog>Cancel</button>
+                </div>
+            </form>
+            <div id="change-password-status" class="status"></div>
+        </div>
     </div>
+
+    <!-- Pool details dialog -->
+    <div id="pool-details-overlay" class="dialog-overlay hidden">
+        <div class="dialog card wide">
+            <h3>Pool details</h3>
+            <div class="space-bar-wrap">
+                <div class="space-bar" id="space-bar" role="img" aria-label="">
+                    <div class="space-bar-used" id="space-bar-used"></div>
+                </div>
+                <div class="space-bar-legend" id="space-bar-legend"></div>
+            </div>
+            <table id="pool-details-table"></table>
+            <h4>Disks</h4>
+            <table id="pool-disks-table">
+                <thead>
+                    <tr><th>Path</th><th class="num">Size</th><th class="num">Block size</th><th>Serial</th></tr>
+                </thead>
+                <tbody id="pool-disks-tbody"></tbody>
+            </table>
+            <div id="pool-details-status" class="status"></div>
+            <div class="dialog-actions">
+                <button type="button" data-close-dialog>Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Download result dialog -->
+    <div id="download-result-overlay" class="dialog-overlay hidden">
+        <div class="dialog card">
+            <h3>Download finished: <span id="dl-name"></span></h3>
+            <table id="dl-table"></table>
+            <div id="dl-message" class="status"></div>
+            <div class="dialog-actions">
+                <button type="button" data-close-dialog>Close</button>
+            </div>
+        </div>
+    </div>
+
     <!-- bundle.js (generated by build.js) provides the gRPC-Web stubs + runtime
          and exposes the `proto` global that app.js depends on. It must load
          before app.js. -->

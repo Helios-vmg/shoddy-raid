@@ -89,7 +89,7 @@ if (goog.DEBUG && !COMPILED) {
  * @constructor
  */
 proto.shoddyraid.ListDirectoryEntry = function(opt_data) {
-  jspb.Message.initialize(this, opt_data, 0, -1, null, null);
+  jspb.Message.initialize(this, opt_data, 0, -1, proto.shoddyraid.ListDirectoryEntry.repeatedFields_, null);
 };
 goog.inherits(proto.shoddyraid.ListDirectoryEntry, jspb.Message);
 if (goog.DEBUG && !COMPILED) {
@@ -735,6 +735,13 @@ proto.shoddyraid.ListDirectoryRequest.prototype.clearPathComponentsList = functi
 
 
 
+/**
+ * List of repeated fields within this message type.
+ * @private {!Array<number>}
+ * @const
+ */
+proto.shoddyraid.ListDirectoryEntry.repeatedFields_ = [7];
+
 
 
 if (jspb.Message.GENERATE_TO_OBJECT) {
@@ -769,7 +776,10 @@ proto.shoddyraid.ListDirectoryEntry.toObject = function(includeInstance, msg) {
 name: jspb.Message.getFieldWithDefault(msg, 1, ""),
 isDir: jspb.Message.getBooleanFieldWithDefault(msg, 2, false),
 fileSize: jspb.Message.getFieldWithDefault(msg, 3, 0),
-storedHash: jspb.Message.getFieldWithDefault(msg, 4, "")
+storedHash: jspb.Message.getFieldWithDefault(msg, 4, ""),
+allOrNothing: jspb.Message.getBooleanFieldWithDefault(msg, 5, false),
+superblockCount: jspb.Message.getFieldWithDefault(msg, 6, 0),
+superblockIdsList: (f = jspb.Message.getRepeatedField(msg, 7)) == null ? undefined : f
   };
 
   if (includeInstance) {
@@ -821,6 +831,17 @@ proto.shoddyraid.ListDirectoryEntry.deserializeBinaryFromReader = function(msg, 
     case 4:
       var value = /** @type {string} */ (reader.readStringRequireUtf8());
       msg.setStoredHash(value);
+      break;
+    case 5:
+      var value = /** @type {boolean} */ (reader.readBool());
+      msg.setAllOrNothing(value);
+      break;
+    case 6:
+      var value = /** @type {number} */ (reader.readUint64());
+      msg.setSuperblockCount(value);
+      break;
+    case 7:
+      reader.readPackableUint64Into(msg.getSuperblockIdsList());
       break;
     default:
       reader.skipField();
@@ -876,6 +897,27 @@ proto.shoddyraid.ListDirectoryEntry.serializeBinaryToWriter = function(message, 
   if (f.length > 0) {
     writer.writeString(
       4,
+      f
+    );
+  }
+  f = message.getAllOrNothing();
+  if (f) {
+    writer.writeBool(
+      5,
+      f
+    );
+  }
+  f = message.getSuperblockCount();
+  if (f !== 0) {
+    writer.writeUint64(
+      6,
+      f
+    );
+  }
+  f = message.getSuperblockIdsList();
+  if (f.length > 0) {
+    writer.writePackedUint64(
+      7,
       f
     );
   }
@@ -951,6 +993,79 @@ proto.shoddyraid.ListDirectoryEntry.prototype.getStoredHash = function() {
  */
 proto.shoddyraid.ListDirectoryEntry.prototype.setStoredHash = function(value) {
   return jspb.Message.setProto3StringField(this, 4, value);
+};
+
+
+/**
+ * optional bool all_or_nothing = 5;
+ * @return {boolean}
+ */
+proto.shoddyraid.ListDirectoryEntry.prototype.getAllOrNothing = function() {
+  return /** @type {boolean} */ (jspb.Message.getBooleanFieldWithDefault(this, 5, false));
+};
+
+
+/**
+ * @param {boolean} value
+ * @return {!proto.shoddyraid.ListDirectoryEntry} returns this
+ */
+proto.shoddyraid.ListDirectoryEntry.prototype.setAllOrNothing = function(value) {
+  return jspb.Message.setProto3BooleanField(this, 5, value);
+};
+
+
+/**
+ * optional uint64 superblock_count = 6;
+ * @return {number}
+ */
+proto.shoddyraid.ListDirectoryEntry.prototype.getSuperblockCount = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 6, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.shoddyraid.ListDirectoryEntry} returns this
+ */
+proto.shoddyraid.ListDirectoryEntry.prototype.setSuperblockCount = function(value) {
+  return jspb.Message.setProto3IntField(this, 6, value);
+};
+
+
+/**
+ * repeated uint64 superblock_ids = 7;
+ * @return {!Array<number>}
+ */
+proto.shoddyraid.ListDirectoryEntry.prototype.getSuperblockIdsList = function() {
+  return /** @type {!Array<number>} */ (jspb.Message.getRepeatedField(this, 7));
+};
+
+
+/**
+ * @param {!Array<number>} value
+ * @return {!proto.shoddyraid.ListDirectoryEntry} returns this
+ */
+proto.shoddyraid.ListDirectoryEntry.prototype.setSuperblockIdsList = function(value) {
+  return jspb.Message.setField(this, 7, value || []);
+};
+
+
+/**
+ * @param {number} value
+ * @param {number=} opt_index
+ * @return {!proto.shoddyraid.ListDirectoryEntry} returns this
+ */
+proto.shoddyraid.ListDirectoryEntry.prototype.addSuperblockIds = function(value, opt_index) {
+  return jspb.Message.addToRepeatedField(this, 7, value, opt_index);
+};
+
+
+/**
+ * Clears the list making it empty but non-null.
+ * @return {!proto.shoddyraid.ListDirectoryEntry} returns this
+ */
+proto.shoddyraid.ListDirectoryEntry.prototype.clearSuperblockIdsList = function() {
+  return this.setSuperblockIdsList([]);
 };
 
 
@@ -1358,7 +1473,7 @@ proto.shoddyraid.DiskInfo.prototype.hasSerial = function() {
  * @private {!Array<number>}
  * @const
  */
-proto.shoddyraid.InfoResult.repeatedFields_ = [10];
+proto.shoddyraid.InfoResult.repeatedFields_ = [10,17];
 
 
 
@@ -1401,7 +1516,14 @@ rawBlockSize: jspb.Message.getFieldWithDefault(msg, 7, 0),
 rawSuperblockSize: jspb.Message.getFieldWithDefault(msg, 8, 0),
 logicalSuperblockSize: jspb.Message.getFieldWithDefault(msg, 9, 0),
 disksList: jspb.Message.toObjectList(msg.getDisksList(),
-    proto.shoddyraid.DiskInfo.toObject, includeInstance)
+    proto.shoddyraid.DiskInfo.toObject, includeInstance),
+totalFiles: jspb.Message.getFieldWithDefault(msg, 11, 0),
+storedFileBytes: jspb.Message.getFieldWithDefault(msg, 12, 0),
+allocatedSuperblocks: jspb.Message.getFieldWithDefault(msg, 13, 0),
+usedBytes: jspb.Message.getFieldWithDefault(msg, 14, 0),
+freeBytes: jspb.Message.getFieldWithDefault(msg, 15, 0),
+unusableSuperblocks: jspb.Message.getFieldWithDefault(msg, 16, 0),
+unusableSuperblockIdsList: (f = jspb.Message.getRepeatedField(msg, 17)) == null ? undefined : f
   };
 
   if (includeInstance) {
@@ -1478,6 +1600,33 @@ proto.shoddyraid.InfoResult.deserializeBinaryFromReader = function(msg, reader) 
       var value = new proto.shoddyraid.DiskInfo;
       reader.readMessage(value,proto.shoddyraid.DiskInfo.deserializeBinaryFromReader);
       msg.addDisks(value);
+      break;
+    case 11:
+      var value = /** @type {number} */ (reader.readUint64());
+      msg.setTotalFiles(value);
+      break;
+    case 12:
+      var value = /** @type {number} */ (reader.readUint64());
+      msg.setStoredFileBytes(value);
+      break;
+    case 13:
+      var value = /** @type {number} */ (reader.readUint64());
+      msg.setAllocatedSuperblocks(value);
+      break;
+    case 14:
+      var value = /** @type {number} */ (reader.readUint64());
+      msg.setUsedBytes(value);
+      break;
+    case 15:
+      var value = /** @type {number} */ (reader.readUint64());
+      msg.setFreeBytes(value);
+      break;
+    case 16:
+      var value = /** @type {number} */ (reader.readUint64());
+      msg.setUnusableSuperblocks(value);
+      break;
+    case 17:
+      reader.readPackableUint64Into(msg.getUnusableSuperblockIdsList());
       break;
     default:
       reader.skipField();
@@ -1577,6 +1726,55 @@ proto.shoddyraid.InfoResult.serializeBinaryToWriter = function(message, writer) 
       10,
       f,
       proto.shoddyraid.DiskInfo.serializeBinaryToWriter
+    );
+  }
+  f = message.getTotalFiles();
+  if (f !== 0) {
+    writer.writeUint64(
+      11,
+      f
+    );
+  }
+  f = message.getStoredFileBytes();
+  if (f !== 0) {
+    writer.writeUint64(
+      12,
+      f
+    );
+  }
+  f = message.getAllocatedSuperblocks();
+  if (f !== 0) {
+    writer.writeUint64(
+      13,
+      f
+    );
+  }
+  f = message.getUsedBytes();
+  if (f !== 0) {
+    writer.writeUint64(
+      14,
+      f
+    );
+  }
+  f = message.getFreeBytes();
+  if (f !== 0) {
+    writer.writeUint64(
+      15,
+      f
+    );
+  }
+  f = message.getUnusableSuperblocks();
+  if (f !== 0) {
+    writer.writeUint64(
+      16,
+      f
+    );
+  }
+  f = message.getUnusableSuperblockIdsList();
+  if (f.length > 0) {
+    writer.writePackedUint64(
+      17,
+      f
     );
   }
 };
@@ -1779,6 +1977,151 @@ proto.shoddyraid.InfoResult.prototype.addDisks = function(opt_value, opt_index) 
  */
 proto.shoddyraid.InfoResult.prototype.clearDisksList = function() {
   return this.setDisksList([]);
+};
+
+
+/**
+ * optional uint64 total_files = 11;
+ * @return {number}
+ */
+proto.shoddyraid.InfoResult.prototype.getTotalFiles = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 11, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.setTotalFiles = function(value) {
+  return jspb.Message.setProto3IntField(this, 11, value);
+};
+
+
+/**
+ * optional uint64 stored_file_bytes = 12;
+ * @return {number}
+ */
+proto.shoddyraid.InfoResult.prototype.getStoredFileBytes = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 12, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.setStoredFileBytes = function(value) {
+  return jspb.Message.setProto3IntField(this, 12, value);
+};
+
+
+/**
+ * optional uint64 allocated_superblocks = 13;
+ * @return {number}
+ */
+proto.shoddyraid.InfoResult.prototype.getAllocatedSuperblocks = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 13, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.setAllocatedSuperblocks = function(value) {
+  return jspb.Message.setProto3IntField(this, 13, value);
+};
+
+
+/**
+ * optional uint64 used_bytes = 14;
+ * @return {number}
+ */
+proto.shoddyraid.InfoResult.prototype.getUsedBytes = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 14, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.setUsedBytes = function(value) {
+  return jspb.Message.setProto3IntField(this, 14, value);
+};
+
+
+/**
+ * optional uint64 free_bytes = 15;
+ * @return {number}
+ */
+proto.shoddyraid.InfoResult.prototype.getFreeBytes = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 15, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.setFreeBytes = function(value) {
+  return jspb.Message.setProto3IntField(this, 15, value);
+};
+
+
+/**
+ * optional uint64 unusable_superblocks = 16;
+ * @return {number}
+ */
+proto.shoddyraid.InfoResult.prototype.getUnusableSuperblocks = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 16, 0));
+};
+
+
+/**
+ * @param {number} value
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.setUnusableSuperblocks = function(value) {
+  return jspb.Message.setProto3IntField(this, 16, value);
+};
+
+
+/**
+ * repeated uint64 unusable_superblock_ids = 17;
+ * @return {!Array<number>}
+ */
+proto.shoddyraid.InfoResult.prototype.getUnusableSuperblockIdsList = function() {
+  return /** @type {!Array<number>} */ (jspb.Message.getRepeatedField(this, 17));
+};
+
+
+/**
+ * @param {!Array<number>} value
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.setUnusableSuperblockIdsList = function(value) {
+  return jspb.Message.setField(this, 17, value || []);
+};
+
+
+/**
+ * @param {number} value
+ * @param {number=} opt_index
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.addUnusableSuperblockIds = function(value, opt_index) {
+  return jspb.Message.addToRepeatedField(this, 17, value, opt_index);
+};
+
+
+/**
+ * Clears the list making it empty but non-null.
+ * @return {!proto.shoddyraid.InfoResult} returns this
+ */
+proto.shoddyraid.InfoResult.prototype.clearUnusableSuperblockIdsList = function() {
+  return this.setUnusableSuperblockIdsList([]);
 };
 
 

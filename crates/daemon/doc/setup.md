@@ -164,30 +164,44 @@ The protocol is defined in `crates/daemon/proto/pool.proto` and
 | RPC                    | Description                                                                 |
 |------------------------|-----------------------------------------------------------------------------|
 | `CreateUser`           | Creates a user with a password (hashed with argon2id).                      |
-| `ChangePassword`       | Changes a user's password (verifies the old password first).                |
+| `ChangePassword`       | Changes a user's password, verifying the old one first. Gated by the `AuthService/ChangePassword` permission — an admin operation that may target any user. |
+| `ChangeOwnPassword`    | Changes the caller's OWN password (verifies the old one first). Always permissible for any authenticated session — never gated by permissions, and strictly self-only (the daemon rejects a username that does not match the session owner). |
 | `CreateGroup`          | Creates a group.                                                            |
 | `SetGroupsForUser`     | Sets the groups a user belongs to (replaces existing memberships).          |
 | `GetGroupsForUser`     | Returns the groups a user belongs to.                                       |
-| `SetUserPermissions`   | Sets a user's own permissions bitmask.                                      |
-| `GetUserPermissions`   | Returns a user's *effective* permissions bitmask (see below).               |
-| `SetGroupPermissions`  | Sets a group's permissions bitmask.                                         |
-| `GetGroupPermissions`  | Returns a group's permissions bitmask.                                      |
+| `Authenticate`         | Verifies username/password; issues the session token used on all other calls. Always callable (no permission check). |
+| `Logout`               | Invalidates a session token. Always callable for an existing session.       |
+| `ListUsers`            | Lists users with their own permissions and group memberships.               |
+| `ListGroups`           | Lists groups with their permission strings.                                 |
+| `ResetUserPassword`    | Resets a user's password without knowing the old one (admin action).        |
+| `SetUserPermissions`   | Sets a user's own permissions string (comma-separated qualified RPC names). |
+| `GetUserPermissions`   | Returns a user's *effective* permissions string (see below).                |
+| `SetGroupPermissions`  | Sets a group's permissions string.                                          |
+| `GetGroupPermissions`  | Returns a group's permissions string.                                       |
 
 ## Authentication and permissions
 
 The auth database is an independent SQLite file with three tables:
 
-- `users` — username, argon2id password hash, own permissions bitmask.
-- `groups` — name, permissions bitmask.
+- `users` — username, argon2id password hash, own permissions string.
+- `groups` — name, permissions string.
 - `user_groups` — membership join table.
 
-Permissions are **OR-masked**: a user's effective permissions are his own
-bitmask bitwise-ORed with the bitmasks of all the groups he belongs to. For
-example, if a user has own permissions `0b0001` and belongs to a group with
-permissions `0b0010`, his effective permissions are `0b0011`.
+Permissions are **comma-separated qualified RPC names**, e.g.
+`PoolService/ReadFile,AuthService/ListUsers`. The special entry `*` grants
+every RPC; it is **stored verbatim** in the DB column (a stored value may be a
+bare `*`). A user's *effective* permissions are the union of his own permissions and
+the permissions of all the groups he belongs to. For example, a user with own
+permissions `PoolService/ReadFile` in a group holding `PoolService/Info`
+effectively has both.
 
-Permissions only control the *callability* of RPC methods; they do not control
-access to the file system or to specific files within the pool.
+**Enforcement**: every RPC except `Authenticate` and `Logout` requires a valid
+session token (issued by `Authenticate`, sent as the `shoddyraid-session`
+metadata key) whose permission set contains `*` or that RPC's qualified name;
+otherwise the daemon returns `PERMISSION_DENIED`. The effective set is computed
+**at login time** and fixed for the session — a user must log in again for
+permission changes to take effect. Effective permissions are not stored; they
+are deducible from the own/group permission strings.
 
 ## Setting up the root account and group
 
@@ -196,25 +210,15 @@ group in the daemon's auth database via `sqlite3`, both with unrestricted
 permissions:
 
 ```sh
-./setup-root.sh
+./setup-root.sh /path/to/auth.db
 ```
 
-Options:
+The auth DB path is a single mandatory positional argument. Fixed values:
 
-- `--auth-db /path/to/auth.db` — use a different auth database path.
-
-Defaults:
-
-- Auth DB `/srv/pool/auth.db`.
 - Username `root`, default password `root`.
-- Group name `root`, unrestricted permissions (all 64 bits set).
-- root user own permissions unrestricted; membership in group root.
-- Effective permissions verified as unrestricted (OR-mask of own + group).
-
-Note: SQLite stores integers as signed 64-bit, so the "unrestricted" mask is
-stored as `-1` (i64); the daemon reads it back as `i64 -> u64` =
-`18446744073709551615` (all 64 bits set). The script inserts `-1` and verifies
-the effective permissions against `-1`.
+- Group name `root`, unrestricted permissions (the bare `*` wildcard, stored verbatim).
+- root user own permissions unrestricted (`*`); membership in group root.
+- Both permission strings verified to hold the `*` wildcard after insertion.
 
 Requires the `sqlite3` CLI (Debian: `sudo apt-get install sqlite3`). The
 script inserts the user, group, and membership rows directly via sqlite3. The
@@ -225,7 +229,7 @@ of other passwords. If the auth DB file does not exist, the script creates it
 and applies the schema (`crates/daemon/doc/auth_schema.txt`).
 
 The root account's default password is `root` — the user is expected to change
-it once they log in (via the `ChangePassword` RPC).
+it once they log in (via the ungated, self-only `ChangeOwnPassword` RPC).
 
 ## Clients
 

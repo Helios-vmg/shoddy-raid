@@ -181,7 +181,8 @@ struct SetGroupsForUserReq {
 #[derive(Deserialize)]
 struct SetUserPermissionsReq {
     username: String,
-    permissions_bitmask: u64,
+    // Comma-separated qualified RPC names; "*" grants every RPC.
+    permissions: String,
 }
 
 #[derive(Deserialize)]
@@ -194,7 +195,8 @@ struct ChangePasswordReq {
 #[derive(Deserialize)]
 struct SetGroupPermissionsReq {
     name: String,
-    permissions_bitmask: u64,
+    // Comma-separated qualified RPC names; "*" grants every RPC.
+    permissions: String,
 }
 
 /// Create user handler: POST /api/auth/create-user.
@@ -279,7 +281,7 @@ async fn set_user_permissions_handler(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)).into_response(),
     };
     let mut auth_client = state.daemon.auth();
-    match auth_client.set_user_permissions(pb::SetUserPermissionsRequest { username: req.username, permissions_bitmask: req.permissions_bitmask }).await {
+    match auth_client.set_user_permissions(pb::SetUserPermissionsRequest { username: req.username, permissions: req.permissions }).await {
         Ok(_) => (StatusCode::OK, "{}").into_response(),
         Err(status) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {}", status.message())).into_response(),
     }
@@ -297,8 +299,8 @@ async fn get_user_permissions_handler(
     let mut auth_client = state.daemon.auth();
     match auth_client.get_user_permissions(pb::GetUserPermissionsRequest { username: req.username }).await {
         Ok(resp) => {
-            let effective = resp.into_inner().effective_permissions_bitmask;
-            (StatusCode::OK, serde_json::to_string(&serde_json::json!({"effective_permissions_bitmask": effective})).unwrap_or_default()).into_response()
+            let effective = resp.into_inner().effective_permissions;
+            (StatusCode::OK, serde_json::to_string(&serde_json::json!({"effective_permissions": effective})).unwrap_or_default()).into_response()
         }
         Err(status) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {}", status.message())).into_response(),
     }
@@ -310,6 +312,9 @@ struct GetUserPermissionsReq {
 }
 
 /// Change password handler: POST /api/auth/change-password.
+/// Proxies to the daemon's GATED admin ChangePassword RPC (may target any user;
+/// requires the AuthService/ChangePassword permission). The self-only, ungated
+/// variant is ChangeOwnPassword.
 async fn change_password_handler(
     State(state): State<WebState>,
     body: String,
@@ -335,7 +340,7 @@ async fn set_group_permissions_handler(
         Err(e) => return (StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)).into_response(),
     };
     let mut auth_client = state.daemon.auth();
-    match auth_client.set_group_permissions(pb::SetGroupPermissionsRequest { name: req.name, permissions_bitmask: req.permissions_bitmask }).await {
+    match auth_client.set_group_permissions(pb::SetGroupPermissionsRequest { name: req.name, permissions: req.permissions }).await {
         Ok(_) => (StatusCode::OK, "{}").into_response(),
         Err(status) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {}", status.message())).into_response(),
     }
@@ -353,8 +358,8 @@ async fn get_group_permissions_handler(
     let mut auth_client = state.daemon.auth();
     match auth_client.get_group_permissions(pb::GetGroupPermissionsRequest { name: req.name }).await {
         Ok(resp) => {
-            let perms = resp.into_inner().permissions_bitmask;
-            (StatusCode::OK, serde_json::to_string(&serde_json::json!({"permissions_bitmask": perms})).unwrap_or_default()).into_response()
+            let perms = resp.into_inner().permissions;
+            (StatusCode::OK, serde_json::to_string(&serde_json::json!({"permissions": perms})).unwrap_or_default()).into_response()
         }
         Err(status) => (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {}", status.message())).into_response(),
     }
