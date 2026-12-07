@@ -43,13 +43,18 @@ impl DaemonState {
         let raid = LibSRaid::open(pool_db_path)
             .with_context(|| format!("Failed to open pool at {:?}", pool_db_path))?;
 
+        // Skip schema initialization if the auth DB already exists.
+        let auth_db_exists = auth_db_path.exists();
+
         let auth_conn = rusqlite::Connection::open(auth_db_path)
             .with_context(|| format!("Failed to open auth DB at {:?}", auth_db_path))?;
 
-        // Initialize auth schema
-        let schema = include_str!("../doc/auth_schema.txt");
-        auth_conn.execute_batch(schema)
-            .context("Failed to initialize auth DB schema")?;
+        if !auth_db_exists {
+            // Initialize auth schema
+            let schema = include_str!("../doc/auth_schema.txt");
+            auth_conn.execute_batch(schema)
+                .context("Failed to initialize auth DB schema")?;
+        }
 
         Ok(Self {
             raid: Arc::new(tokio::sync::Mutex::new(raid)),
@@ -555,7 +560,7 @@ pub async fn run(config: config::DaemonConfig) -> Result<()> {
         &config.pool_db_path,
         &config.auth_db_path,
     )
-    .context("Failed to initialize daemon state")?;
+    .map_err(|e| anyhow::anyhow!("Failed to initialize daemon state: {:#}", e))?;
 
     let addr: std::net::SocketAddr = config.endpoint.parse()
         .with_context(|| format!("Failed to parse endpoint address {:?}", config.endpoint))?;

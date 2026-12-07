@@ -338,7 +338,7 @@ fn main() -> Result<()> {
             // daemon config's TLS settings (cert/key paths or generation params).
             tokio::runtime::Runtime::new()?
                 .block_on(daemon::run(daemon_config))
-                .with_context(|| format!("Failed to run daemon"))?;
+                .map_err(|e| anyhow::anyhow!("Failed to run daemon: {:#}", e))?;
         }
     }
 
