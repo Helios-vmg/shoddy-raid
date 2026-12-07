@@ -9,24 +9,31 @@ use daemon::pb;
 use serde::Deserialize;
 use std::sync::Arc;
 
+use crate::beacon;
 use crate::daemon_client::DaemonClient;
 use crate::session::SessionManager;
 
-/// The web server state holds the daemon client and session manager.
+/// The web server state holds the daemon client, session manager, and the
+/// shared beacon-discovered daemon map.
 #[derive(Clone)]
 pub struct WebState {
     /// Daemon client (tonic clients to daemon PoolService + AuthService).
     daemon: Arc<DaemonClient>,
     /// Session manager (token -> username map).
     sessions: Arc<SessionManager>,
+    /// Shared beacon-discovered daemons (daemon_id -> DiscoveredDaemon), so the
+    /// front-end can learn the real daemon endpoint via /api/daemon-endpoint.
+    daemon_map: beacon::DaemonMap,
 }
 
 impl WebState {
-    /// Creates the web state with a daemon client and session manager.
-    pub fn new(daemon: DaemonClient, sessions: SessionManager) -> Self {
+    /// Creates the web state with a daemon client, session manager, and shared
+    /// beacon daemon map.
+    pub fn new(daemon: DaemonClient, sessions: SessionManager, daemon_map: beacon::DaemonMap) -> Self {
         Self {
             daemon: Arc::new(daemon),
             sessions: Arc::new(sessions),
+            daemon_map,
         }
     }
 }
@@ -35,6 +42,8 @@ impl WebState {
 /// Routes proxy browser HTTP calls to daemon gRPC RPCs.
 pub fn build_router(state: WebState) -> Router {
     Router::new()
+        // Daemon discovery route (front-end uses this to learn the real endpoint)
+        .route("/api/daemon-endpoint", get(daemon_endpoint_handler))
         // Auth management routes
         .route("/api/auth/authenticate", post(authenticate_handler))
         .route("/api/auth/create-user", post(create_user_handler))
@@ -53,6 +62,32 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/pool/read-file-status", get(read_file_status_handler))
         .route("/api/pool/read-file", get(read_file_handler))
         .with_state(state)
+}
+
+/// Daemon endpoint handler: GET /api/daemon-endpoint.
+/// Returns the beacon-discovered daemons with a browser-reachable URL for each,
+/// so the front-end can connect to the daemon directly (correct host + port +
+/// scheme) instead of guessing. If no daemon has been discovered yet, returns
+/// an empty list and the front-end falls back to its own default.
+async fn daemon_endpoint_handler(
+    State(state): State<WebState>,
+) -> Response {
+    let daemons = state.daemon_map.read().await;
+    let items: Vec<serde_json::Value> = daemons.values().map(|d| {
+        serde_json::json!({
+            "daemon_id": d.daemon_id,
+            // browser_url is the ready-to-use URL (host from UDP source IP, port
+            // from the daemon's listen endpoint, scheme from the tls flag).
+            "endpoint": d.browser_url(),
+        })
+    }).collect();
+    let body = serde_json::json!({ "daemons": items });
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json".to_string())],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 /// Extracts the session token from a cookie header; looks up the username.

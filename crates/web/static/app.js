@@ -7,20 +7,77 @@
 // (the bundler resolves the require() imports at compile time).
 
 // --- Daemon endpoint configuration ---
-// The browser connects to the daemon endpoint directly. The endpoint is set by
-// the user (or auto-discovered via the UDP beacon; placeholder: manual set).
-const DAEMON_ENDPOINT = "http://127.0.0.1:9000"; // placeholder: configurable/discovered
+// The browser connects to the daemon directly via gRPC-Web. The endpoint is
+// resolved in this order:
+//   1. Explicit override (manual/advanced): window.SHODDY_DAEMON_ENDPOINT set
+//      before app.js runs, or a ?daemon=<url> query param.
+//   2. Beacon discovery: the web server listens for UDP beacons from running
+//      daemons and exposes them at /api/daemon-endpoint (host = daemon's real
+//      IP, port = its listen port, scheme = http/https). We use that.
+//   3. Last resort: same host as this page on port 9000 (only if no beacon was
+//      seen and no override was given).
+async function resolveDaemonEndpoint() {
+    // 1) Explicit overrides.
+    if (typeof window !== 'undefined' && window.SHODDY_DAEMON_ENDPOINT) {
+        return String(window.SHODDY_DAEMON_ENDPOINT);
+    }
+    try {
+        const params = new URLSearchParams(location.search);
+        if (params.get('daemon')) {
+            return params.get('daemon');
+        }
+    } catch (_) { /* non-browser context */ }
+
+    // 2) Ask the web server for beacon-discovered daemons.
+    try {
+        const res = await fetch('/api/daemon-endpoint', { cache: 'no-store' });
+        if (res.ok) {
+            const data = await res.json();
+            const found = (data.daemons || []).find((d) => d && d.endpoint);
+            if (found) {
+                return found.endpoint;
+            }
+        }
+    } catch (_) { /* web server unreachable or no daemons yet */ }
+
+    // 3) Last resort: same host as the page, port 9000.
+    const scheme = location.protocol === 'https:' ? 'https' : 'http';
+    const host = (location.hostname || '127.0.0.1');
+    return scheme + '://' + host + ':9000';
+}
 
 // --- Clients ---
-// Create the gRPC-Web clients to the daemon's AuthService and PoolService.
-// The generated stubs export proto.shoddyraid.AuthServiceClient and
-// proto.shoddyraid.PoolServiceClient (CommonJS require style).
-const authService = new proto.shoddyraid.AuthServiceClient(DAEMON_ENDPOINT, null, null);
-const poolService = new proto.shoddyraid.PoolServiceClient(DAEMON_ENDPOINT, null, null);
+// The gRPC-Web clients are created lazily, once the endpoint is resolved.
+// Handlers call ensureClients() before using them; it resolves exactly once and
+// caches the promise so concurrent calls share the same initialization.
+let authService = null;
+let poolService = null;
+let clientsReadyPromise = null;
+
+async function createClients() {
+    const endpoint = await resolveDaemonEndpoint();
+    authService = new proto.shoddyraid.AuthServiceClient(endpoint, null, null);
+    poolService = new proto.shoddyraid.PoolServiceClient(endpoint, null, null);
+}
+
+function ensureClients() {
+    if (!clientsReadyPromise) {
+        clientsReadyPromise = createClients().catch((e) => {
+            // Allow a retry on the next call after a failure.
+            clientsReadyPromise = null;
+            throw e;
+        });
+    }
+    return clientsReadyPromise;
+}
+
+// Kick off discovery now so clients are ready by the time the user interacts.
+ensureClients();
 
 // --- Login ---
-document.getElementById('login-form').addEventListener('submit', (e) => {
+document.getElementById('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const username = document.getElementById('login-username').value;
     const password = document.getElementById('login-password').value;
     const statusDiv = document.getElementById('login-status');
@@ -44,8 +101,9 @@ document.getElementById('login-form').addEventListener('submit', (e) => {
 });
 
 // --- Create User ---
-document.getElementById('create-user-form').addEventListener('submit', (e) => {
+document.getElementById('create-user-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const username = document.getElementById('create-user-username').value;
     const password = document.getElementById('create-user-password').value;
     const statusDiv = document.getElementById('create-user-status');
@@ -64,8 +122,9 @@ document.getElementById('create-user-form').addEventListener('submit', (e) => {
 });
 
 // --- Create Group ---
-document.getElementById('create-group-form').addEventListener('submit', (e) => {
+document.getElementById('create-group-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const name = document.getElementById('create-group-name').value;
     const statusDiv = document.getElementById('create-group-status');
 
@@ -82,8 +141,9 @@ document.getElementById('create-group-form').addEventListener('submit', (e) => {
 });
 
 // --- Set Groups for User ---
-document.getElementById('set-groups-form').addEventListener('submit', (e) => {
+document.getElementById('set-groups-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const username = document.getElementById('set-groups-username').value;
     const groupNames = document.getElementById('set-groups-groupnames').value.split(',').map(s => s.trim()).filter(s => s.length > 0);
     const statusDiv = document.getElementById('set-groups-status');
@@ -104,8 +164,9 @@ document.getElementById('set-groups-form').addEventListener('submit', (e) => {
 });
 
 // --- Get Groups for User ---
-document.getElementById('get-groups-form').addEventListener('submit', (e) => {
+document.getElementById('get-groups-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const username = document.getElementById('get-groups-username').value;
     const statusDiv = document.getElementById('get-groups-status');
 
@@ -122,8 +183,9 @@ document.getElementById('get-groups-form').addEventListener('submit', (e) => {
 });
 
 // --- Set User Permissions ---
-document.getElementById('set-user-perms-form').addEventListener('submit', (e) => {
+document.getElementById('set-user-perms-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const username = document.getElementById('set-user-perms-username').value;
     const bitmask = parseInt(document.getElementById('set-user-perms-bitmask').value) || 0;
     const statusDiv = document.getElementById('set-user-perms-status');
@@ -142,8 +204,9 @@ document.getElementById('set-user-perms-form').addEventListener('submit', (e) =>
 });
 
 // --- Get User Permissions ---
-document.getElementById('get-user-perms-form').addEventListener('submit', (e) => {
+document.getElementById('get-user-perms-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const username = document.getElementById('get-user-perms-username').value;
     const statusDiv = document.getElementById('get-user-perms-status');
 
@@ -160,8 +223,9 @@ document.getElementById('get-user-perms-form').addEventListener('submit', (e) =>
 });
 
 // --- Change Password ---
-document.getElementById('change-password-form').addEventListener('submit', (e) => {
+document.getElementById('change-password-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const username = document.getElementById('change-password-username').value;
     const oldPassword = document.getElementById('change-password-old').value;
     const newPassword = document.getElementById('change-password-new').value;
@@ -182,8 +246,9 @@ document.getElementById('change-password-form').addEventListener('submit', (e) =
 });
 
 // --- Set Group Permissions ---
-document.getElementById('set-group-perms-form').addEventListener('submit', (e) => {
+document.getElementById('set-group-perms-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const name = document.getElementById('set-group-perms-name').value;
     const bitmask = parseInt(document.getElementById('set-group-perms-bitmask').value) || 0;
     const statusDiv = document.getElementById('set-group-perms-status');
@@ -202,8 +267,9 @@ document.getElementById('set-group-perms-form').addEventListener('submit', (e) =
 });
 
 // --- Get Group Permissions ---
-document.getElementById('get-group-perms-form').addEventListener('submit', (e) => {
+document.getElementById('get-group-perms-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    await ensureClients();
     const name = document.getElementById('get-group-perms-name').value;
     const statusDiv = document.getElementById('get-group-perms-status');
 
@@ -220,7 +286,8 @@ document.getElementById('get-group-perms-form').addEventListener('submit', (e) =
 });
 
 // --- Pool Info ---
-document.getElementById('pool-info-btn').addEventListener('click', () => {
+document.getElementById('pool-info-btn').addEventListener('click', async () => {
+    await ensureClients();
     const statusDiv = document.getElementById('pool-info-status');
 
     const request = new proto.shoddyraid.InfoRequest();
@@ -228,17 +295,27 @@ document.getElementById('pool-info-btn').addEventListener('click', () => {
     poolService.info(request, {}, (err, response) => {
         if (err) {
             statusDiv.textContent = 'Failed: code=' + err.code + ', message=' + err.message;
-        } else {
-            statusDiv.textContent = 'Pool info: total_disks=' + response.getTotalDisks() +
-                ', usable=' + response.getUsablePoolBytes() +
-                ', superblocks=' + response.getTotalSuperblocks() +
-                ', disks=' + JSON.stringify(response.getDisksList().map(d => ({path: d.getPath(), size: d.getSize(), block_size: d.getBlockSize(), serial: d.getSerial() || null}));
+            return;
         }
+
+        // Summarize each disk as a plain object for display.
+        const disks = response.getDisksList().map((d) => ({
+            path: d.getPath(),
+            size: d.getSize(),
+            block_size: d.getBlockSize(),
+            serial: d.getSerial() || null,
+        }));
+
+        statusDiv.textContent = 'Pool info: total_disks=' + response.getTotalDisks() +
+            ', usable=' + response.getUsablePoolBytes() +
+            ', superblocks=' + response.getTotalSuperblocks() +
+            ', disks=' + JSON.stringify(disks);
     });
 });
 
 // --- List Directory ---
-document.getElementById('browse-btn').addEventListener('click', () => {
+document.getElementById('browse-btn').addEventListener('click', async () => {
+    await ensureClients();
     const path = document.getElementById('browse-path').value;
     const statusDiv = document.getElementById('browse-status');
     const treeDiv = document.getElementById('browse-tree');
@@ -268,7 +345,8 @@ document.getElementById('browse-btn').addEventListener('click', () => {
 });
 
 // --- File Metadata ---
-document.getElementById('metadata-btn').addEventListener('click', () => {
+document.getElementById('metadata-btn').addEventListener('click', async () => {
+    await ensureClients();
     const path = document.getElementById('metadata-path').value;
     const statusDiv = document.getElementById('metadata-status');
 
@@ -289,7 +367,8 @@ document.getElementById('metadata-btn').addEventListener('click', () => {
 });
 
 // --- Read File Status ---
-document.getElementById('status-btn').addEventListener('click', () => {
+document.getElementById('status-btn').addEventListener('click', async () => {
+    await ensureClients();
     const path = document.getElementById('status-path').value;
     const resultDiv = document.getElementById('status-result');
 
@@ -313,7 +392,8 @@ document.getElementById('status-btn').addEventListener('click', () => {
 });
 
 // --- Download File ---
-document.getElementById('download-btn').addEventListener('click', () => {
+document.getElementById('download-btn').addEventListener('click', async () => {
+    await ensureClients();
     const path = document.getElementById('download-path').value;
     const statusDiv = document.getElementById('download-status');
 

@@ -577,11 +577,14 @@ pub async fn run(config: config::DaemonConfig) -> Result<()> {
         .with_context(|| "Failed to build TLS config")?;
 
     // Spawn the UDP beacon broadcast task. The beacon carries a JSON payload:
-    // {daemon_id, endpoint, tls_cert_pem optional} so web servers can discover
-    // this daemon and connect (with TLS if the cert is included).
+    // {daemon_id, endpoint, tls, tls_cert_pem optional} so web servers can
+    // discover this daemon and connect (with TLS if `tls` is set). The web
+    // server combines `endpoint`'s port with the UDP source IP to build the
+    // browser-reachable URL.
     let beacon_payload = serde_json::json!({
         "daemon_id": format!("daemon-{}", addr.port()),
         "endpoint": config.endpoint,
+        "tls": tls_config.is_some(),
         "tls_cert_pem": None::<String> // placeholder: cert PEM extraction deferred; web assumes plaintext or asks user
     });
     let beacon_bytes = serde_json::to_vec(&beacon_payload)
@@ -599,10 +602,18 @@ pub async fn run(config: config::DaemonConfig) -> Result<()> {
                 return;
             }
         };
+        // Linux requires SO_BROADCAST on the sending socket or send_to() to a
+        // broadcast address (255.255.255.255) fails with EPERM — without this,
+        // every beacon is silently dropped and no web server ever discovers us.
+        if let Err(e) = socket.set_broadcast(true) {
+            eprintln!("Failed to enable SO_BROADCAST on beacon socket: {}", e);
+            return;
+        }
         let interval = std::time::Duration::from_secs(config.beacon_interval_seconds);
         loop {
-            if socket.send_to(&beacon_bytes, beacon_addr).await.is_err() {
-                // Broadcast failed; continue trying.
+            if let Err(e) = socket.send_to(&beacon_bytes, beacon_addr).await {
+                // Log (don't crash): a transient network hiccup shouldn't kill the daemon.
+                eprintln!("Beacon broadcast to {} failed: {}", beacon_addr, e);
             }
             tokio::time::sleep(interval).await;
         }
@@ -613,10 +624,29 @@ pub async fn run(config: config::DaemonConfig) -> Result<()> {
     // Apply the gRPC-Web translation layer so browser grpc-web clients can call
     // the daemon directly, without an external proxy. For plaintext servers we
     // also enable HTTP/1 acceptance (the browser handles ALPN for TLS servers).
+    //
+    // CORS: browsers enforce the Same-Origin Policy on cross-origin requests.
+    // The web UI is served from one origin (e.g. http://raid-test:8080) while
+    // the daemon listens on another (e.g. http://raid-test:9000), so the browser
+    // sends an OPTIONS preflight that must be answered with Access-Control-*
+    // headers before the real call proceeds. We add a permissive CORS layer as
+    // the OUTERMOST layer: in tower's ServiceBuilder (which tonic delegates to),
+    // the FIRST .layer() added becomes outermost and runs first on each request,
+    // so cors must be added BEFORE GrpcWebLayer. If GrpcWeb were outer, it would
+    // reject the OPTIONS preflight with a bare 400 (HTTP/1 non-gRPC requests are
+    // rejected immediately) before CORS could answer it. This is an
+    // internal tool; authentication still happens at the RPC level (Authenticate
+    // verifies credentials), so allowing any origin here does not weaken auth.
+    let cors = tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any);
+
     if let Some(tls_config) = tls_config {
         // TLS: no need to enable HTTP/1 (browser handles ALPN).
         Server::builder()
             .tls_config(tls_config)?
+            .layer(cors)
             .layer(tonic_web::GrpcWebLayer::new())
             .add_service(pool_svc)
             .add_service(auth_svc)
@@ -627,6 +657,7 @@ pub async fn run(config: config::DaemonConfig) -> Result<()> {
         // Plaintext: enable HTTP/1 acceptance for grpc-web browser clients.
         Server::builder()
             .accept_http1(true)
+            .layer(cors)
             .layer(tonic_web::GrpcWebLayer::new())
             .add_service(pool_svc)
             .add_service(auth_svc)
