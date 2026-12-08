@@ -2,7 +2,8 @@ mod auth;
 pub mod config;
 
 use anyhow::{Context, Result};
-use libsraid::LibSRaid;
+use libsraid::device::BoxDevice;
+use libsraid::{LibSRaid, PoolGeometry};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tonic::{Request, Response, Status, transport::Server};
@@ -39,6 +40,16 @@ struct UploadSession {
     reserved_paths: HashSet<Vec<String>>,
     all_or_nothing: i64,
     logical_superblock_size: u64,
+    /// Pool geometry, read once at BeginUpload so per-superblock writes never
+    /// re-query the database.
+    geom: PoolGeometry,
+    /// The pool's disks, opened ONCE at BeginUpload and reused for every
+    /// superblock write of this session (instead of re-opening each disk —
+    /// with its header validation — per superblock). Shared via Arc so any
+    /// number of concurrent entry streams can use the same handles; the inner
+    /// mutex serializes actual writes. Dropped when the session is released
+    /// and no stream holds a clone anymore.
+    disks: std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
 }
 
 impl UploadSession {
@@ -784,6 +795,15 @@ impl PoolService for DaemonState {
         }
 
         drop(tx);
+
+        // Open the pool's disks ONCE for this session (geometry already read
+        // above). Every superblock write of every entry stream reuses these
+        // handles instead of re-opening each disk per superblock.
+        let geom = libsraid::db::get_geometry(raid.db_path())
+            .map_err(|e| Status::internal(format!("Failed to read pool geometry: {}", e)))?;
+        let disks = raid.open_pool_disks()
+            .map_err(|e| Status::internal(format!("Failed to open pool disks: {}", e)))?;
+
         let session = UploadSession {
             session_id,
             entries,
@@ -793,6 +813,8 @@ impl PoolService for DaemonState {
             reserved_paths,
             all_or_nothing: req.all_or_nothing,
             logical_superblock_size,
+            geom,
+            disks: std::sync::Arc::new(tokio::sync::Mutex::new(disks)),
         };
         let session_id = session.session_id.clone();
         uploads.register(session);
@@ -823,9 +845,10 @@ impl PoolService for DaemonState {
         let session_id = first.session_id.clone();
         let entry_index = first.entry_index as usize;
 
-        // Fetch the entry metadata (file_size, superblock_ids) and register this
-        // stream as active for the entry (at most one active stream per entry).
-        let (file_size, superblock_ids, logical_superblock_size) = {
+        // Fetch the entry metadata (file_size, superblock_ids), the session's
+        // pre-opened disks + geometry, and register this stream as active for
+        // the entry (at most one active stream per entry).
+        let (file_size, superblock_ids, logical_superblock_size, geom, disks) = {
             let mut uploads = self.uploads.write().await;
             let session = uploads.sessions.get(&session_id);
             if session.is_none() {
@@ -843,28 +866,36 @@ impl PoolService for DaemonState {
             }
             let meta = session.entries[entry_index].clone();
             let logical_superblock_size = session.logical_superblock_size;
+            // Clone the session's pre-opened disk handles and geometry (both
+            // cheap: Arc clone + Copy) so this stream never re-opens a disk or
+            // re-queries the DB per superblock. The inner mutex serializes
+            // writes across concurrent entry streams of the same session.
+            let geom = session.geom.clone();
+            let disks = session.disks.clone();
             uploads.sessions.get_mut(&session_id).unwrap().active_streams.insert(entry_index);
-            (meta.file_size, meta.superblock_ids, logical_superblock_size)
+            (meta.file_size, meta.superblock_ids, logical_superblock_size, geom, disks)
         };
 
         // Process the stream: feed chunks to a local BLAKE3 hasher and write
-        // full logical superblocks to disk as they fill. The raid lock is taken
-        // only for the brief superblock writes, not for the whole stream.
+        // full logical superblocks to disk as they fill. The disks were opened
+        // once at BeginUpload; no raid lock is needed for the writes (the
+        // session's reservations guarantee exclusive use of its superblocks).
         let mut hasher = blake3::Hasher::new();
         let mut received: u64 = 0;
         let mut sb_buffer: Vec<u8> = Vec::new();
         let mut sb_index: usize = 0;
 
         // Process a single chunk: bounds-check, hash, buffer, and flush full
-        // superblocks to disk.
+        // superblocks to disk. (Reservation release on failure is the caller's
+        // job.)
         async fn process_chunk(
-            self_: &DaemonState,
-            session_id: &str,
             chunk: pb::WriteUploadFileChunk,
             entry_index: usize,
             file_size: u64,
             logical_superblock_size: u64,
             superblock_ids: &[u64],
+            geom: &PoolGeometry,
+            disks: &std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
             hasher: &mut blake3::Hasher,
             received: &mut u64,
             sb_buffer: &mut Vec<u8>,
@@ -882,24 +913,19 @@ impl PoolService for DaemonState {
             while sb_buffer.len() >= logical_superblock_size as usize {
                 let buf = sb_buffer[..logical_superblock_size as usize].to_vec();
                 let sb_id = superblock_ids[*sb_index];
-                let mut raid = self_.raid.lock().await;
-                if let Err(e) = raid.write_superblock(sb_id, buf) {
-                    // Release the reservation so a failed write doesn't leak it
-                    // (a leaked reservation blocks all future uploads until reset).
-                    drop(raid);
-                    let mut uploads = self_.uploads.write().await;
-                    uploads.release(session_id);
+                // Write directly to the session's pre-opened disks (opened once
+                // at BeginUpload). On failure the caller releases the reservation.
+                let mut disk_files = disks.lock().await;
+                if let Err(e) = libsraid::disk::write_superblock_to_disks(sb_id, buf, geom, &mut *disk_files) {
                     return Err(anyhow::anyhow!("Failed to write superblock: {}", e));
                 }
-                // (bounds-check / entry-mismatch errors are handled by the caller,
-                // which releases the reservation before returning.)
                 *sb_index += 1;
                 sb_buffer.drain(..logical_superblock_size as usize);
             }
             Ok(())
         }
 
-        if let Err(e) = process_chunk(self, &session_id, first, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
+        if let Err(e) = process_chunk(first, entry_index, file_size, logical_superblock_size, &superblock_ids, &geom, &disks, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
             // Any failure here (bounds check, mismatch, write error) must release
             // the reservation so it isn't leaked.
             let mut uploads = self.uploads.write().await;
@@ -912,7 +938,7 @@ impl PoolService for DaemonState {
             let msg = stream.message().await;
             match msg {
                 Ok(Some(chunk)) => {
-                    if let Err(e) = process_chunk(self, &session_id, chunk, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
+                    if let Err(e) = process_chunk(chunk, entry_index, file_size, logical_superblock_size, &superblock_ids, &geom, &disks, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
                         // Any failure here must release the reservation so it isn't leaked.
                         let mut uploads = self.uploads.write().await;
                         uploads.release(&session_id);
@@ -943,11 +969,10 @@ impl PoolService for DaemonState {
         // Flush any remaining partial superblock (padded by write_superblock).
         if !sb_buffer.is_empty() {
             let sb_id = superblock_ids[sb_index];
-            let mut raid = self.raid.lock().await;
-            if let Err(e) = raid.write_superblock(sb_id, sb_buffer) {
+            let mut disk_files = disks.lock().await;
+            if let Err(e) = libsraid::disk::write_superblock_to_disks(sb_id, sb_buffer, &geom, &mut *disk_files) {
                 // Release the reservation so a failed write doesn't leak it
                 // (a leaked reservation blocks all future uploads until reset).
-                drop(raid);
                 let mut uploads = self.uploads.write().await;
                 uploads.release(&session_id);
                 return Err(Status::internal(format!("Failed to write superblock: {}", e)));

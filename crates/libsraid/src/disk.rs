@@ -4,9 +4,14 @@ use crate::{
 };
 use anyhow::Result;
 
-/// Writes a superblock to the pool.
-/// Pads the data to the logical superblock size by repeating it.
-pub fn write_superblock(
+/// Writes a superblock to the pool using an already-open set of disks.
+/// Pads short data with zeros up to the logical superblock size (the read
+/// path takes only the first `needed` bytes, so padding is invisible).
+///
+/// Callers that write many superblocks in a row should open each disk ONCE
+/// (`LibSRaid::open_pool_disks`) and pass the handles here for every
+/// superblock, instead of re-opening the disks per call.
+pub fn write_superblock_to_disks(
     superblock_id: u64,
     mut data: Vec<u8>,
     geom: &PoolGeometry,

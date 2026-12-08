@@ -346,8 +346,8 @@ fn spawn_worker(
                                         stored_bytes: w.stored_bytes,
                                     }).ok();
                                     if w.committed {
-                                        // Whole upload committed; stop.
-                                        return;
+                                        // Whole upload committed; skip remaining entries.
+                                        break;
                                     }
                                 }
                                 Err(e) => {

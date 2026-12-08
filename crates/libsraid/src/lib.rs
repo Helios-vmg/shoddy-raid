@@ -1,6 +1,6 @@
 pub mod db;
-mod device;
-mod disk;
+pub mod device;
+pub mod disk;
 mod file_ops;
 mod fs;
 mod pool;
@@ -11,6 +11,9 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Pool geometry (disk count, min disk size) and derived sizing helpers.
+pub use pool::PoolGeometry;
 
 pub const BLOCK_SIZE: u64 = 516 * 1024; // 516 KiB
 pub const DATA_SIZE: u64 = 512 * 1024; // 512 KiB
@@ -88,6 +91,11 @@ impl LibSRaid {
     /// directly (get_file_id_with_tx, delete_file_with_tx, etc.).
     pub fn conn(&mut self) -> &mut Connection {
         &mut self.conn
+    }
+
+    /// Returns this pool's database file path.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     /// Creates a new pool with the given database path and disk paths
@@ -233,8 +241,19 @@ impl LibSRaid {
     pub fn write_superblock(&mut self, superblock_id: u64, data: Vec<u8>) -> Result<()> {
         let geom = db::get_geometry(&self.db_path)?;
         let mut disk_files = db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)?;
-        crate::disk::write_superblock(superblock_id, data, &geom, &mut disk_files)?;
+        crate::disk::write_superblock_to_disks(superblock_id, data, &geom, &mut disk_files)?;
         Ok(())
+    }
+
+    /// Opens the pool's disks (from the `disks` table) for direct writing.
+    /// Intended for callers that write many superblocks in a row and want to
+    /// open each disk ONCE: pair this with `db::get_geometry` and feed both to
+    /// `disk::write_superblock_to_disks` per superblock instead of calling
+    /// `LibSRaid::write_superblock` (which re-queries the DB and re-opens
+    /// every disk on each call). The returned handles are plain file-backed
+    /// devices; drop them when done.
+    pub fn open_pool_disks(&mut self) -> Result<Vec<device::BoxDevice>> {
+        db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)
     }
 
     /// Returns the IDs of the superblocks assigned to a file, in file order.

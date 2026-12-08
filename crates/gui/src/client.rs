@@ -100,12 +100,18 @@ pub async fn stream_upload_file(
     std::thread::spawn(move || {
         use std::io::Read;
         let mut reader = std::io::BufReader::new(file);
+        let mut last_print = std::time::Instant::now();
         loop {
             let mut buf = vec![0u8; 1024 * 1024];
             match reader.read(&mut buf) {
                 Ok(0) => break, // EOF
                 Ok(n) => {
                     buf.truncate(n);
+                    let now = std::time::Instant::now();
+                    let elapsed_s = now.duration_since(last_print).as_secs_f64().max(1e-9);
+                    last_print = now;
+                    let speed_mib_s = (n as f64 / 1024.0 / 1024.0) / elapsed_s;
+                    eprintln!("Sending {} bytes ({:.2} MiB/s)", n, speed_mib_s);
                     if tx.blocking_send(daemon::pb::WriteUploadFileChunk {
                         session_id: session_id.clone(),
                         entry_index,

@@ -3,7 +3,11 @@ use anyhow::Result;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 
-pub trait Device {
+/// The `Send + Sync` supertraits make `Box<dyn Device>` shareable across
+/// threads, so callers (e.g. the daemon's upload path) can hold a set of open
+/// disks in long-lived state and reuse it from async contexts. Both concrete
+/// implementations are plain data over an OS file handle, which is Send+Sync.
+pub trait Device: Send + Sync {
     fn size(&self) -> Result<u64>;
     fn block_size(&self) -> Result<u64>;
     fn serial(&self) -> Result<Option<String>>;
@@ -11,6 +15,9 @@ pub trait Device {
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<()>;
     fn read(&mut self, offset: u64, dst: &mut [u8]) -> Result<()>;
 }
+
+/// Owned handle to an open disk (virtual or physical block device).
+pub type BoxDevice = Box<dyn Device>;
 
 pub fn open_device(path: &Path) -> Result<Box<dyn Device>> {
     // Try to open as a vdisk first; fall back to a plain block device. We rely

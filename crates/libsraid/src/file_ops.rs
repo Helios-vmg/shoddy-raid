@@ -76,7 +76,7 @@ fn add_file_with_tx(
         // Update hasher with superblock data
         hasher.update(&superblock_data);
 
-        crate::disk::write_superblock(superblock_id, superblock_data, &geom, &mut disk_files)?;
+        crate::disk::write_superblock_to_disks(superblock_id, superblock_data, &geom, &mut disk_files)?;
     }
 
     // Finalize with database transaction
