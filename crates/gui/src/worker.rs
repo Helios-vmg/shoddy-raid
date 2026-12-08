@@ -1,0 +1,410 @@
+//! Background worker: owns the tokio runtime, the daemon client, and the
+//! session token. The UI sends `Command`s over an mpsc channel and receives
+//! `Event`s back; this module translates each command into gRPC calls against
+//! the daemon and reports the outcome.
+//!
+//! The client is established lazily on the first Connect command (sent by the
+//! login screen), so a failed initial connection never kills the worker — the
+//! user can pick another beacon-discovered daemon and retry.
+
+use crate::client::{self, stream_upload_file, with_session};
+use crate::messages::{Command, Event};
+use daemon::pb;
+use std::io::Write;
+use std::sync::mpsc as std_mpsc;
+
+/// Spawns the worker thread. `endpoint`/`ca_cert` are the CLI defaults, used
+/// only if a command arrives before any Connect (the login screen always
+/// sends Connect first).
+pub fn spawn_worker(
+    endpoint: String,
+    ca_cert: Option<String>,
+    cmd_rx: std_mpsc::Receiver<Command>,
+    evt_tx: std_mpsc::Sender<Event>,
+) {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
+        runtime.block_on(async move {
+            // Default endpoint/cert (CLI args). Used only if a command arrives
+            // before any Connect; the login screen always sends Connect first.
+            let default_endpoint = endpoint;
+            let default_cert = ca_cert;
+            let mut client: Option<client::DaemonClient> = None;
+            let mut token: Option<String> = None;
+
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    Command::Connect { endpoint, tls_cert_pem, ca_cert_path } => {
+                        // Drop any previous session: the token belongs to the
+                        // old daemon and is meaningless on a new one.
+                        token = None;
+                        // Prefer the beacon-advertised cert (inline PEM); fall
+                        // back to reading a CA file from disk if only a path
+                        // was provided (CLI endpoint).
+                        let mut cert_pem: Option<String> = tls_cert_pem.clone();
+                        if cert_pem.is_none() {
+                            if let Some(p) = &ca_cert_path {
+                                match std::fs::read_to_string(p) {
+                                    Ok(c) => cert_pem = Some(c),
+                                    Err(e) => {
+                                        evt_tx.send(Event::ConnectErr { message: format!("Failed to read CA cert {}: {}", p, e) }).ok();
+                                    }
+                                }
+                            }
+                        }
+                        match client::DaemonClient::connect(&endpoint, cert_pem.as_deref()).await {
+                            Ok(c) => {
+                                client = Some(c);
+                                evt_tx.send(Event::ConnectOk { endpoint }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ConnectErr { message: format!("Failed to connect to {}: {}", endpoint, e) }).ok();
+                            }
+                        }
+                    }
+                    Command::Logout => {
+                        if let (Some(c), Some(t)) = (&client, token.clone()) {
+                            let _ = c.auth().logout(with_session(pb::LogoutRequest { token: t.clone() }, &t)).await;
+                        }
+                        token = None;
+                        evt_tx.send(Event::LogoutOk).ok();
+                    }
+                    Command::Login { username, password } => {
+                        // Resolve the client: use the connected one if present,
+                        // otherwise connect to the CLI default endpoint.
+                        let c = match &client {
+                            Some(c) => c.clone(),
+                            None => match client::DaemonClient::connect(&default_endpoint, default_cert.as_deref()).await {
+                                Ok(c) => { client = Some(c.clone()); c }
+                                Err(e) => {
+                                    evt_tx.send(Event::LoginErr { message: format!("Failed to connect to {}: {}", default_endpoint, e) }).ok();
+                                    continue;
+                                }
+                            },
+                        };
+                        let resp = c.auth().authenticate(pb::AuthenticateRequest {
+                            username: username.clone(),
+                            password,
+                        }).await;
+                        match resp {
+                            Ok(r) => {
+                                let t = r.into_inner().token;
+                                token = Some(t.clone());
+                                evt_tx.send(Event::LoginOk { token: t, username }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::LoginErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::Info => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().info(with_session(pb::InfoRequest {}, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                evt_tx.send(Event::InfoOk { info: r.into_inner() }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::InfoErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::ListDir { path } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().list_directory(with_session(pb::ListDirectoryRequest {
+                            path_components: path.clone(),
+                        }, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                evt_tx.send(Event::ListDirOk { path, entries: r.into_inner().entries }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ListDirErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::Download { path, save_to } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().read_file(with_session(pb::ReadFileRequest {
+                            path_components: path.clone(),
+                        }, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                let mut stream = r.into_inner();
+                                let mut out = std::fs::File::create(&save_to).ok();
+                                let mut final_status: Option<pb::ReadFileChunk> = None;
+                                let mut ok = true;
+                                loop {
+                                    let msg = stream.message().await;
+                                    match msg {
+                                        Ok(Some(c)) => {
+                                            if c.r#final {
+                                                final_status = Some(c);
+                                            } else if let Some(f) = out.as_mut() {
+                                                f.write_all(&c.data).ok();
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(e) => {
+                                            ok = false;
+                                            evt_tx.send(Event::DownloadErr { message: e.message().to_string() }).ok();
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    let fs = final_status.unwrap_or(pb::ReadFileChunk {
+                                        data: vec![], r#final: true, unrecoverable_superblocks: vec![],
+                                        whole_file_hash_match: false, aborted_and_deleted: false,
+                                    });
+                                    let msg = format!(
+                                        "hash_match={} unrecoverable={} aborted={}",
+                                        fs.whole_file_hash_match, fs.unrecoverable_superblocks.len(), fs.aborted_and_deleted
+                                    );
+                                    evt_tx.send(Event::DownloadOk { path, message: msg }).ok();
+                                }
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::DownloadErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::BeginUpload { dst_root, entries, all_or_nothing } => {
+                        let tok = token.clone().unwrap_or_default();
+                        let Some(c) = client.as_ref() else { continue };
+                        let req_entries = entries.iter().map(|e| pb::UploadEntry {
+                            path_components: e.path_components.clone(),
+                            file_size: e.file_size,
+                        }).collect();
+                        let resp = c.pool().begin_upload(with_session(pb::BeginUploadRequest {
+                            dst_root,
+                            entries: req_entries,
+                            all_or_nothing,
+                        }, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                let b = r.into_inner();
+                                evt_tx.send(Event::BeginUploadOk {
+                                    session_id: b.session_id,
+                                    committed: b.committed,
+                                    files_committed: b.files_committed,
+                                    stored_bytes: b.stored_bytes,
+                                }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::BeginUploadErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::UploadFiles { session_id, entries } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        for (idx, entry) in entries.iter().enumerate() {
+                            // Stream the file to the daemon in ONE WriteUploadFile RPC, reading
+                            // ≤1 MiB chunks from disk on demand. The server only considers an entry
+                            // complete when a single stream delivers its full declared size, so one
+                            // call per entry is required (not one call per chunk). Memory stays ~3 MiB
+                            // regardless of file size — files larger than RAM can be uploaded.
+                            let resp = stream_upload_file(&mut c.pool(), &entry.source_path, session_id.clone(), idx as u32, &tok).await;
+                            match resp {
+                                Ok(w) => {
+                                    evt_tx.send(Event::WriteFileOk {
+                                        received_bytes: w.received_bytes,
+                                        complete: w.complete,
+                                        committed: w.committed,
+                                        files_committed: w.files_committed,
+                                        stored_bytes: w.stored_bytes,
+                                    }).ok();
+                                    if w.committed {
+                                        // Whole upload committed; skip remaining entries.
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    evt_tx.send(Event::WriteFileErr { message: e.to_string() }).ok();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Command::AbortUpload { session_id } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().abort_upload(with_session(pb::AbortUploadRequest {
+                            session_id,
+                        }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::AbortUploadOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::AbortUploadErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::DeleteFile { path } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().delete_file(with_session(pb::DeleteFileRequest {
+                            path_components: path.clone(),
+                        }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::DeleteFileOk { path }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::DeleteFileErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::Scrub { dry_run } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().scrub(with_session(pb::ScrubRequest { dry_run }, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                evt_tx.send(Event::ScrubOk { result: r.into_inner() }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ScrubErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::ListUsers => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().list_users(with_session(pb::ListUsersRequest {}, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                evt_tx.send(Event::ListUsersOk { users: r.into_inner().users }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ListUsersErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::ListGroups => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().list_groups(with_session(pb::ListGroupsRequest {}, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                evt_tx.send(Event::ListGroupsOk { groups: r.into_inner().groups }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ListGroupsErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::ListPermissions => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().list_permissions(with_session(pb::ListPermissionsRequest {}, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                evt_tx.send(Event::ListPermissionsOk { permissions: r.into_inner().permissions }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ListPermissionsErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::CreateUser { username, password } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().create_user(with_session(pb::CreateUserRequest { username, password }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::CreateUserOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::CreateUserErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::CreateGroup { name } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().create_group(with_session(pb::CreateGroupRequest { name }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::CreateGroupOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::CreateGroupErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::SetGroupsForUser { username, group_names } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().set_groups_for_user(with_session(pb::SetGroupsForUserRequest { username, group_names }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::SetGroupsForUserOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::SetGroupsForUserErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::SetUserPermissions { username, permissions } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().set_user_permissions(with_session(pb::SetUserPermissionsRequest { username, permissions }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::SetUserPermissionsOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::SetUserPermissionsErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::SetGroupPermissions { name, permissions } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().set_group_permissions(with_session(pb::SetGroupPermissionsRequest { name, permissions }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::SetGroupPermissionsOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::SetGroupPermissionsErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::ResetUserPassword { username, new_password } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().reset_user_password(with_session(pb::ResetUserPasswordRequest { username, new_password }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::ResetUserPasswordOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ResetUserPasswordErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::ChangeOwnPassword { username, old_password, new_password } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.auth().change_own_password(with_session(pb::ChangeOwnPasswordRequest { username, old_password, new_password }, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::ChangeOwnPasswordOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ChangeOwnPasswordErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    });
+}

@@ -1,0 +1,332 @@
+//! App state: the UI's model of the world plus the event-handling logic that
+//! applies worker `Event`s to it. The egui drawing code lives in `ui`.
+
+use crate::beacon;
+use crate::config;
+use crate::messages::{Command, Event, UploadEntry};
+use daemon::pb;
+use std::sync::mpsc as std_mpsc;
+
+/// The full UI state. Owns the command/event channel ends, the session, the
+/// daemon discovery state, and the per-view data.
+pub struct App {
+    pub cmd_tx: std_mpsc::Sender<Command>,
+    pub evt_rx: std_mpsc::Receiver<Event>,
+    // Session
+    pub logged_in: bool,
+    pub username: String,
+    pub token: String,
+    // Daemon discovery (UDP beacon, same mechanism as the web UI)
+    pub daemon_url: Option<String>,
+    pub ca_cert_path: Option<String>,
+    /// The beacon UDP port currently being listened on. Editable in the login
+    /// screen; persisted to the user config dir when changed.
+    pub beacon_port: u16,
+    /// Text buffer for the beacon port field (kept as text so the user can
+    /// type freely; parsed on Apply).
+    pub beacon_port_text: String,
+    pub discovered_daemons: Vec<beacon::DiscoveredDaemon>,
+    pub selected_daemon: usize,
+    pub daemon_evt_rx: std_mpsc::Receiver<beacon::DiscoveredDaemon>,
+    /// Sender half of the discovery channel; cloned into each listener thread
+    /// so a respawned listener still delivers to this same receiver.
+    pub daemon_tx: std_mpsc::Sender<beacon::DiscoveredDaemon>,
+    /// Stop flag for the current listener thread (set on respawn so the old
+    /// thread exits instead of leaking).
+    pub beacon_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    // Views
+    pub view: View,
+    // Pool details (fetched on demand; shown while `show_pool_details` is set)
+    pub info: Option<pb::InfoResult>,
+    pub show_pool_details: bool,
+    /// One-shot flag: focus the username field once when the login screen is
+    /// first drawn.
+    pub focus_username_once: bool,
+    // Browser
+    pub current_path: Vec<String>,
+    pub entries: Vec<pb::ListDirectoryEntry>,
+    // Upload
+    pub upload: UploadState,
+    // Scrub
+    pub scrub_result: Option<String>,
+    // Admin
+    pub users: Vec<pb::UserEntry>,
+    pub groups: Vec<pb::GroupEntry>,
+    pub permissions: Vec<String>,
+    // Admin editing state
+    pub edit_user: Option<String>,
+    pub edit_user_perms: String,
+    pub edit_user_groups: String,
+    pub edit_group: Option<String>,
+    pub edit_group_perms: String,
+    pub reset_user: Option<String>,
+    pub reset_pass: String,
+    // Status / messages
+    pub status: String,
+    // Input buffers
+    pub login_user: String,
+    pub login_pass: String,
+    pub dst_root: String,
+    pub all_or_nothing: bool,
+    pub new_user: String,
+    pub new_user_pass: String,
+    pub new_group: String,
+    pub change_old: String,
+    pub change_new: String,
+    pub scrub_dry_run: bool,
+}
+
+pub enum View {
+    Login,
+    Browser,
+    Admin,
+}
+
+pub struct UploadState {
+    pub active: bool,
+    pub session_id: String,
+    pub entries: Vec<UploadEntry>,
+    pub current_entry: usize,
+    pub total_bytes: u64,
+    pub sent_bytes: u64,
+    pub message: String,
+}
+
+impl UploadState {
+    pub fn idle() -> Self {
+        UploadState {
+            active: false,
+            session_id: String::new(),
+            entries: Vec::new(),
+            current_entry: 0,
+            total_bytes: 0,
+            sent_bytes: 0,
+            message: String::new(),
+        }
+    }
+}
+
+impl App {
+    pub fn new(
+        cmd_tx: std_mpsc::Sender<Command>,
+        evt_rx: std_mpsc::Receiver<Event>,
+        daemon_evt_rx: std_mpsc::Receiver<beacon::DiscoveredDaemon>,
+        daemon_tx: std_mpsc::Sender<beacon::DiscoveredDaemon>,
+        ca_cert_path: Option<String>,
+        beacon_port: u16,
+    ) -> Self {
+        App {
+            cmd_tx,
+            evt_rx,
+            logged_in: false,
+            username: String::new(),
+            token: String::new(),
+            daemon_url: None,
+            ca_cert_path,
+            beacon_port,
+            beacon_port_text: beacon_port.to_string(),
+            discovered_daemons: Vec::new(),
+            selected_daemon: 0,
+            daemon_evt_rx,
+            daemon_tx,
+            beacon_stop: None,
+            view: View::Login,
+            info: None,
+            show_pool_details: false,
+            focus_username_once: true,
+            current_path: Vec::new(),
+            entries: Vec::new(),
+            upload: UploadState::idle(),
+            scrub_result: None,
+            users: Vec::new(),
+            groups: Vec::new(),
+            permissions: Vec::new(),
+            edit_user: None,
+            edit_user_perms: String::new(),
+            edit_user_groups: String::new(),
+            edit_group: None,
+            edit_group_perms: String::new(),
+            reset_user: None,
+            reset_pass: String::new(),
+            status: String::new(),
+            login_user: String::new(),
+            login_pass: String::new(),
+            dst_root: String::new(),
+            all_or_nothing: false,
+            new_user: String::new(),
+            new_user_pass: String::new(),
+            new_group: String::new(),
+            change_old: String::new(),
+            change_new: String::new(),
+            scrub_dry_run: true,
+        }
+    }
+
+    pub fn send(&self, cmd: Command) {
+        self.cmd_tx.send(cmd).ok();
+    }
+
+    /// Restarts the beacon listener on `port` (stopping the previous thread)
+    /// and persists the port to the user config dir so it survives restarts.
+    pub fn apply_beacon_port(&mut self, port: u16) {
+        // Stop the old listener thread; its receiver stays valid because the
+        // sender was cloned into App at construction.
+        if let Some(stop) = self.beacon_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.beacon_port = port;
+        self.beacon_port_text = port.to_string();
+        // Persist for next launch (best effort: a config write failure should
+        // not break discovery in this session).
+        if let Err(e) = config::save_beacon_port(port) {
+            eprintln!("Failed to save beacon port to user config: {}", e);
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.beacon_stop = Some(std::sync::Arc::clone(&stop));
+        let tx = self.daemon_tx.clone();
+        beacon::spawn_listener(port, tx, stop);
+    }
+
+    /// Polls the event channels and applies events to state. Also folds in
+    /// any daemons discovered by the beacon listener thread since last frame.
+    pub fn poll_events(&mut self) {
+        while let Ok(d) = self.daemon_evt_rx.try_recv() {
+            if !self.discovered_daemons.iter().any(|x| x.url == d.url) {
+                self.discovered_daemons.push(d);
+            }
+        }
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            match evt {
+                Event::ConnectOk { endpoint } => {
+                    self.daemon_url = Some(endpoint);
+                }
+                Event::ConnectErr { message } => {
+                    self.status = format!("{}", message);
+                }
+                Event::LoginOk { token, username } => {
+                    self.logged_in = true;
+                    self.token = token;
+                    self.username = username.clone();
+                    self.view = View::Browser;
+                    self.status = format!("Logged in as {}", username);
+                    self.send(Command::ListDir { path: vec![] });
+                }
+                Event::LoginErr { message } => {
+                    self.status = format!("Login failed: {}", message);
+                }
+                Event::LogoutOk => {
+                    self.logged_in = false;
+                    self.token.clear();
+                    self.view = View::Login;
+                    self.status = "Logged out".to_string();
+                }
+                Event::InfoOk { info } => {
+                    self.info = Some(info);
+                    self.show_pool_details = true;
+                    self.status = "Pool info refreshed".to_string();
+                }
+                Event::InfoErr { message } => self.status = format!("Info error: {}", message),
+                Event::ListDirOk { path, entries } => {
+                    self.current_path = path;
+                    self.entries = entries;
+                }
+                Event::ListDirErr { message } => self.status = format!("List error: {}", message),
+                Event::DownloadOk { path, message } => {
+                    self.status = format!("Downloaded {}: {}", path.join("/"), message);
+                }
+                Event::DownloadErr { message } => self.status = format!("Download error: {}", message),
+                Event::BeginUploadOk { session_id, committed, files_committed, stored_bytes, .. } => {
+                    if committed {
+                        self.upload.active = false;
+                        self.status = format!("Upload committed immediately: {} files, {} bytes", files_committed, stored_bytes);
+                        self.send(Command::ListDir { path: self.current_path.clone() });
+                    } else {
+                        self.upload.session_id = session_id.clone();
+                        self.upload.active = true;
+                        self.upload.current_entry = 0;
+                        self.upload.sent_bytes = 0;
+                        self.status = "Upload started".to_string();
+                        // Kick off the streaming upload in the worker.
+                        let entries = self.upload.entries.clone();
+                        self.send(Command::UploadFiles { session_id, entries });
+                    }
+                }
+                Event::BeginUploadErr { message } => {
+                    self.upload.active = false;
+                    self.status = format!("Upload rejected: {}", message);
+                }
+                Event::WriteFileOk { received_bytes, complete, committed, files_committed, stored_bytes } => {
+                    self.upload.sent_bytes += received_bytes;
+                    if committed {
+                        self.upload.active = false;
+                        self.status = format!("Upload committed: {} files, {} bytes", files_committed, stored_bytes);
+                        self.send(Command::ListDir { path: self.current_path.clone() });
+                    } else if complete {
+                        self.upload.current_entry += 1;
+                    }
+                }
+                Event::WriteFileErr { message } => {
+                    self.upload.active = false;
+                    self.status = format!("Upload error: {}", message);
+                }
+                Event::AbortUploadOk => {
+                    self.upload.active = false;
+                    self.status = "Upload aborted".to_string();
+                }
+                Event::AbortUploadErr { message } => self.status = format!("Abort error: {}", message),
+                Event::DeleteFileOk { path } => {
+                    self.status = format!("Deleted {}", path.join("/"));
+                    self.send(Command::ListDir { path: self.current_path.clone() });
+                }
+                Event::DeleteFileErr { message } => self.status = format!("Delete error: {}", message),
+                Event::ScrubOk { result } => {
+                    self.scrub_result = Some(format!(
+                        "Repaired files: {}\nRepaired blocks: {}\nDamaged: {}\nBytes read: {}\nElapsed: {:.3}s",
+                        result.repairable_or_repaired_files,
+                        result.repairable_or_repaired_blocks,
+                        result.damaged_files.join(", "),
+                        result.raw_bytes_read,
+                        result.elapsed_seconds,
+                    ));
+                    self.status = "Scrub complete".to_string();
+                }
+                Event::ScrubErr { message } => self.status = format!("Scrub error: {}", message),
+                Event::ListUsersOk { users } => self.users = users,
+                Event::ListUsersErr { message } => self.status = format!("List users error: {}", message),
+                Event::ListGroupsOk { groups } => self.groups = groups,
+                Event::ListGroupsErr { message } => self.status = format!("List groups error: {}", message),
+                Event::ListPermissionsOk { permissions } => self.permissions = permissions,
+                Event::ListPermissionsErr { message } => self.status = format!("List permissions error: {}", message),
+                Event::CreateUserOk => {
+                    self.status = "User created".to_string();
+                    self.send(Command::ListUsers);
+                }
+                Event::CreateUserErr { message } => self.status = format!("Create user error: {}", message),
+                Event::CreateGroupOk => {
+                    self.status = "Group created".to_string();
+                    self.send(Command::ListGroups);
+                }
+                Event::CreateGroupErr { message } => self.status = format!("Create group error: {}", message),
+                Event::SetGroupsForUserOk => {
+                    self.status = "Groups updated".to_string();
+                    self.send(Command::ListUsers);
+                }
+                Event::SetGroupsForUserErr { message } => self.status = format!("Set groups error: {}", message),
+                Event::SetUserPermissionsOk => {
+                    self.status = "Permissions updated".to_string();
+                    self.send(Command::ListUsers);
+                }
+                Event::SetUserPermissionsErr { message } => self.status = format!("Set permissions error: {}", message),
+                Event::SetGroupPermissionsOk => {
+                    self.status = "Group permissions updated".to_string();
+                    self.send(Command::ListGroups);
+                }
+                Event::SetGroupPermissionsErr { message } => self.status = format!("Set group perms error: {}", message),
+                Event::ResetUserPasswordOk => self.status = "Password reset".to_string(),
+                Event::ResetUserPasswordErr { message } => self.status = format!("Reset password error: {}", message),
+                Event::ChangeOwnPasswordOk => self.status = "Password changed".to_string(),
+                Event::ChangeOwnPasswordErr { message } => self.status = format!("Change password error: {}", message),
+            }
+        }
+    }
+}
