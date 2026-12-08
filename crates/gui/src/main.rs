@@ -566,8 +566,12 @@ struct App {
     beacon_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     // Views
     view: View,
-    // Pool details
+    // Pool details (fetched on demand; shown while `show_pool_details` is set)
     info: Option<pb::InfoResult>,
+    show_pool_details: bool,
+    /// One-shot flag: focus the username field once when the login screen is
+    /// first drawn.
+    focus_username_once: bool,
     // Browser
     current_path: Vec<String>,
     entries: Vec<pb::ListDirectoryEntry>,
@@ -658,6 +662,8 @@ impl App {
             beacon_stop: None,
             view: View::Login,
             info: None,
+            show_pool_details: false,
+            focus_username_once: true,
             current_path: Vec::new(),
             entries: Vec::new(),
             upload: UploadState::idle(),
@@ -746,6 +752,7 @@ impl App {
                 }
                 Event::InfoOk { info } => {
                     self.info = Some(info);
+                    self.show_pool_details = true;
                     self.status = "Pool info refreshed".to_string();
                 }
                 Event::InfoErr { message } => self.status = format!("Info error: {}", message),
@@ -881,8 +888,14 @@ impl eframe::App for GuiApp {
                     ui.label(format!("user: {}", app.username));
                     let daemon = app.daemon_url.clone().unwrap_or_else(|| "not connected".to_string());
                     ui.label(format!("daemon: {}", daemon));
-                    if ui.button("Pool details").clicked() {
-                        app.send(Command::Info);
+                    // Toggle: fetch on first show, hide afterwards.
+                    let pd_label = if app.show_pool_details { "Hide pool details" } else { "Pool details" };
+                    if ui.button(pd_label).clicked() {
+                        if app.show_pool_details {
+                            app.show_pool_details = false;
+                        } else {
+                            app.send(Command::Info);
+                        }
                     }
                     if ui.button("Admin tools").clicked() {
                         app.view = View::Admin;
@@ -994,14 +1007,21 @@ fn draw_login(ui: &mut egui::Ui, app: &mut App) {
     });
 
     ui.add_space(10.0);
+    // Focus the username field on startup (once), so typing goes straight in.
+    let user_id = egui::Id::unique("login-username");
+    if app.focus_username_once {
+        app.focus_username_once = false;
+        ui.ctx().memory_mut(|mem| mem.request_focus(user_id));
+    }
     ui.horizontal(|ui| {
         ui.label("Username:");
-        ui.text_edit_singleline(&mut app.login_user);
+        ui.add(egui::TextEdit::singleline(&mut app.login_user).id(user_id));
     });
     let mut login_requested = false;
     ui.horizontal(|ui| {
         ui.label("Password:");
-        let resp = ui.text_edit_singleline(&mut app.login_pass);
+        // Passwords are masked (dots) instead of echoed in plaintext.
+        let resp = ui.add(egui::TextEdit::singleline(&mut app.login_pass).password(true));
         // Enter in the password field attempts login (same as clicking Login).
         // egui drops focus on the frame Enter is pressed, so detect it via
         // lost_focus() + key_pressed(Enter) — the documented idiom.
@@ -1032,29 +1052,101 @@ fn draw_login(ui: &mut egui::Ui, app: &mut App) {
     ui.label("  gui [endpoint] [ca_cert.pem] [beacon_port]");
 }
 
+/// Formats a byte count the way the web UI does (KiB/MiB/GiB/TiB, 1 decimal).
+fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} {}", n, UNITS[0])
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
+}
+
+/// One label/value row of the pool details panel.
+fn info_row(ui: &mut egui::Ui, label: String, value: String) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.strong(value);
+    });
+}
+
 fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
-    // Pool details (shown when Info has been fetched)
-    if let Some(info) = app.info.clone() {
-        ui.group(|ui| {
-            ui.label(format!(
-                "Pool: {} disks, {} usable bytes, {} free bytes, efficiency {:.2}",
-                info.total_disks, info.usable_pool_bytes, info.free_bytes, info.efficiency
-            ));
-            ui.label(format!(
-                "Files: {} | stored: {} bytes | superblocks: {} total, {} allocated, {} unusable",
-                info.total_files, info.stored_file_bytes, info.total_superblocks,
-                info.allocated_superblocks, info.unusable_superblocks
-            ));
-            if !info.unusable_superblock_ids.is_empty() {
-                let ids = info.unusable_superblock_ids
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                ui.label(format!("Unusable superblocks: {}", ids));
+    // Pool details (shown while the toggle is on and Info has been fetched).
+    if app.show_pool_details {
+        match app.info.clone() {
+            Some(info) => {
+                ui.group(|ui| {
+                    info_row(ui, "Total disks".into(), info.total_disks.to_string());
+                    info_row(ui, "Raw pool size".into(), fmt_bytes(info.raw_pool_bytes));
+                    info_row(
+                        ui,
+                        format!("Usable pool size (RAID efficiency {:.1}%)", info.efficiency),
+                        fmt_bytes(info.usable_pool_bytes),
+                    );
+                    info_row(ui, "Used space".into(), fmt_bytes(info.used_bytes));
+                    info_row(ui, "Free space".into(), fmt_bytes(info.free_bytes));
+
+                    // Used vs free bar of the usable pool (web-UI parity).
+                    let total = info.used_bytes + info.free_bytes;
+                    if total > 0 {
+                        let pct = ((info.used_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                        let bar_w = ui.available_width().max(50.0);
+                        let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(bar_w, 14.0));
+                        let fill_rect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + bar_w * pct / 100.0, rect.max.y));
+                        ui.painter().rect_filled(rect, 2.0, ui.visuals().widgets.noninteractive.bg_fill);
+                        ui.painter().rect_filled(fill_rect, 2.0, ui.visuals().selection.bg_fill);
+                        ui.advance_cursor_after_rect(rect);
+                        ui.label(format!(
+                            "Used {} ({:.1}%)   Free {}",
+                            fmt_bytes(info.used_bytes), pct, fmt_bytes(info.free_bytes)
+                        ));
+                    }
+
+                    info_row(ui, "Total files".into(), info.total_files.to_string());
+                    info_row(ui, "Stored file bytes".into(), fmt_bytes(info.stored_file_bytes));
+                    info_row(
+                        ui,
+                        "Superblocks (allocated / total)".into(),
+                        format!("{}/{}", info.allocated_superblocks, info.total_superblocks),
+                    );
+                    info_row(ui, "Logical superblock size".into(), fmt_bytes(info.logical_superblock_size));
+
+                    if !info.unusable_superblock_ids.is_empty() {
+                        let ids = info.unusable_superblock_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ");
+                        info_row(ui, format!("Unusable superblocks ({})", info.unusable_superblocks), ids);
+                    } else {
+                        info_row(ui, "Unusable superblocks".into(), "none detected".into());
+                    }
+
+                    // Per-disk table (web-UI parity).
+                    if !info.disks.is_empty() {
+                        ui.strong(format!("Disks ({})", info.disks.len()));
+                        for d in &info.disks {
+                            let serial = d.serial.clone().unwrap_or_else(|| "—".to_string());
+                            ui.horizontal(|ui| {
+                                ui.label(d.path.clone());
+                                ui.separator();
+                                ui.label(fmt_bytes(d.size));
+                                ui.label(fmt_bytes(d.block_size));
+                                ui.label(serial);
+                            });
+                        }
+                    }
+                });
+                ui.separator();
             }
-        });
-        ui.separator();
+            None => {
+                // Toggle is on but the fetch hasn't landed yet.
+                ui.label("Loading pool details…");
+                ui.separator();
+            }
+        }
     }
 
     // Breadcrumb
