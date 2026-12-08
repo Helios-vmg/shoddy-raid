@@ -84,12 +84,20 @@ pub fn upload_stream(rx: tokio::sync::mpsc::Receiver<daemon::pb::WriteUploadFile
 /// chunks from disk on demand. A background thread feeds a bounded channel (2
 /// in flight), so client memory stays ~3 MiB regardless of file size — files
 /// larger than RAM can be uploaded without buffering them whole.
+///
+/// Live progress: `progress_tx` receives an `Event::UploadProgress` per chunk
+/// with the cumulative bytes sent for this entry (offset by
+/// `entry_offset_bytes`, the sizes of earlier entries in the batch), so a
+/// single large file advances the UI bar continuously instead of only when
+/// its stream completes.
 pub async fn stream_upload_file(
     pool: &mut daemon::pb::pool_service_client::PoolServiceClient<Channel>,
     path: &std::path::Path,
     session_id: String,
     entry_index: u32,
     token: &str,
+    progress_tx: Option<std::sync::mpsc::Sender<crate::messages::Event>>,
+    entry_offset_bytes: u64,
 ) -> Result<daemon::pb::WriteUploadFileResult> {
     let file = std::fs::File::open(path)
         .map_err(|e| anyhow::anyhow!("Failed to open {}: {}", path.display(), e))?;
@@ -100,24 +108,23 @@ pub async fn stream_upload_file(
     std::thread::spawn(move || {
         use std::io::Read;
         let mut reader = std::io::BufReader::new(file);
-        let mut last_print = std::time::Instant::now();
+        let mut sent: u64 = 0;
         loop {
             let mut buf = vec![0u8; 1024 * 1024];
             match reader.read(&mut buf) {
                 Ok(0) => break, // EOF
                 Ok(n) => {
                     buf.truncate(n);
-                    let now = std::time::Instant::now();
-                    let elapsed_s = now.duration_since(last_print).as_secs_f64().max(1e-9);
-                    last_print = now;
-                    let speed_mib_s = (n as f64 / 1024.0 / 1024.0) / elapsed_s;
-                    eprintln!("Sending {} bytes ({:.2} MiB/s)", n, speed_mib_s);
                     if tx.blocking_send(daemon::pb::WriteUploadFileChunk {
                         session_id: session_id.clone(),
                         entry_index,
                         data: buf,
                     }).is_err() {
                         break; // consumer dropped (RPC ended/failed); stop reading
+                    }
+                    sent += n as u64;
+                    if let Some(tx) = &progress_tx {
+                        tx.send(crate::messages::Event::UploadProgress { bytes_sent: entry_offset_bytes + sent }).ok();
                     }
                 }
                 Err(_) => break, // read error: end the stream early (server releases)

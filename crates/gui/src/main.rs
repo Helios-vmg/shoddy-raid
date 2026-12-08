@@ -10,7 +10,9 @@
 //!   - Pool details (Info)
 //!   - Browser with breadcrumb + file download (ReadFile stream)
 //!   - Upload a file or directory (BeginUpload -> per-file WriteUploadFile ->
-//!     auto-commit; Cancel -> AbortUpload)
+//!     auto-commit; Cancel -> AbortUpload). Also supports OS drag-and-drop of
+//!     multiple files/directories into the browser window: a confirmation
+//!     dialog offers all-or-nothing or cancel before one atomic upload.
 //!   - Delete a file (DeleteFile)
 //!   - Scrub (dry-run toggle)
 //!   - Admin tools: users/groups/permissions, reset password, change own password

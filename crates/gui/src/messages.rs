@@ -88,6 +88,11 @@ pub enum Event {
         stored_bytes: u64,
     },
     WriteFileErr { message: String },
+    /// Live upload progress: cumulative bytes sent so far in this session
+    /// (including earlier entries). Emitted per chunk by the reader thread
+    /// (see client::stream_upload_file), so a single large file updates the
+    /// bar continuously instead of only at the end of its stream.
+    UploadProgress { bytes_sent: u64 },
     AbortUploadOk,
     AbortUploadErr { message: String },
     DeleteFileOk { path: Vec<String> },

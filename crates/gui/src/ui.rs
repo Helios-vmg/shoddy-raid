@@ -2,10 +2,11 @@
 //! All UI state lives in `App` (see `app`); this module only renders it and
 //! translates widget interactions into `Command`s.
 
-use crate::app::{App, View};
+use crate::app::{App, PendingDrop, View};
 use crate::config;
 use crate::messages::{Command, UploadEntry};
 use eframe::egui;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
@@ -24,7 +25,26 @@ impl GuiApp {
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.app.poll_events();
+        // eframe only repaints on input or explicit request. Command results
+        // (pool details, delete, list, upload progress, ...) arrive later via
+        // worker events; without further input nothing would trigger a redraw
+        // until the mouse moves. Keep redrawing (~10 fps) while any command is
+        // still in flight so results appear promptly.
+        if self.app.pending_ops > 0 {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let app = &mut self.app;
+
+        // Drag-and-drop from the OS file manager (native): collect the dropped
+        // paths once per frame and stage them for confirmation in the browser.
+        // egui delivers them via RawInput::dropped_files; on native each
+        // handle's path() is an absolute local path.
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
+        });
+        if !dropped.is_empty() {
+            handle_drops(app, &dropped);
+        }
 
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
             // Top bar
@@ -69,6 +89,9 @@ impl eframe::App for GuiApp {
             // Status line
             if !app.status.is_empty() {
                 ui.label(app.status.clone());
+                if ui.button("OK").clicked(){
+                    app.status.clear();
+                }
                 ui.separator();
             }
 
@@ -223,6 +246,13 @@ fn info_row(ui: &mut egui::Ui, label: String, value: String) {
 }
 
 fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
+    // Drag-and-drop confirmation (see handle_drops): while a batch is staged,
+    // show only this panel so nothing else in the browser can be touched.
+    if app.pending_drop.is_some() {
+        draw_pending_drop_dialog(ui, app);
+        return;
+    }
+
     // Pool details (shown while the toggle is on and Info has been fetched).
     if app.show_pool_details {
         match app.info.clone() {
@@ -295,16 +325,18 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
         }
     }
 
-    // Breadcrumb
+    // Breadcrumb. Clone the components first: send() needs &mut app, which
+    // conflicts with an iterator holding a borrow of current_path.
+    let path_comps = app.current_path.clone();
     ui.horizontal(|ui| {
         if ui.button("root").clicked() {
             app.send(Command::ListDir { path: vec![] });
         }
-        for (i, comp) in app.current_path.iter().enumerate() {
+        for (i, comp) in path_comps.iter().enumerate() {
             ui.label("/");
             let label = comp.clone();
             if ui.button(label).clicked() {
-                let path = app.current_path[..i + 1].to_vec();
+                let path = path_comps[..i + 1].to_vec();
                 app.send(Command::ListDir { path });
             }
         }
@@ -312,42 +344,33 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
 
     ui.separator();
 
-    // Upload controls
-    ui.horizontal(|ui| {
-        ui.label("Upload to:");
-        ui.text_edit_singleline(&mut app.dst_root);
-        ui.checkbox(&mut app.all_or_nothing, "all-or-nothing");
-        if ui.button("Upload file...").clicked() {
-            start_upload(app, false);
-        }
-        if ui.button("Upload directory...").clicked() {
-            start_upload(app, true);
-        }
-        if app.upload.active {
-            if ui.button("Cancel upload").clicked() {
-                let sid = app.upload.session_id.clone();
-                app.send(Command::AbortUpload { session_id: sid });
-            }
-        }
-    });
-
-    // Upload progress
+    // Upload status. Drag-and-drop is the upload path (see handle_drops);
+    // while an upload runs we show progress and a cancel button.
     if app.upload.active {
+        // Progress is byte-based, not entry-count based: a batch of many small
+        // files plus one large one should track actual transfer.
         let total = app.upload.total_bytes.max(1);
-        let pct = (app.upload.sent_bytes as f32 / total as f32) * 100.0;
-        let pct_str = format!("{:.1}", pct);
-        ui.label(format!(
-            "Uploading entry {}/{}: {}%",
-            app.upload.current_entry + 1,
-            app.upload.entries.len(),
-            pct_str
-        ));
+        let fraction = (app.upload.sent_bytes as f32 / total as f32).clamp(0.0, 1.0);
+        ui.add(egui::ProgressBar::new(fraction).text(format!(
+            "Uploading: {} of {} ({:.1}%)",
+            fmt_bytes(app.upload.sent_bytes),
+            fmt_bytes(app.upload.total_bytes),
+            fraction * 100.0
+        )));
+        if ui.button("Cancel upload").clicked() {
+            let sid = app.upload.session_id.clone();
+            app.send(Command::AbortUpload { session_id: sid });
+        }
+    } else {
+        ui.label("Tip: drag files or directories from your file manager onto this window to upload them here.");
     }
 
     ui.separator();
 
-    // Entries table
-    for entry in &app.entries {
+    // Entries table. Clone the list first: send() needs &mut app, which
+    // conflicts with an iterator holding a borrow of entries.
+    let entries = app.entries.clone();
+    for entry in &entries {
         ui.horizontal(|ui| {
             if entry.is_dir {
                 ui.label("📁");
@@ -395,61 +418,6 @@ fn short_hash(h: &str) -> String {
     }
 }
 
-/// Starts an upload: opens a file/directory picker, walks the tree into
-/// entries, and sends BeginUpload.
-fn start_upload(app: &mut App, is_dir: bool) {
-    let picked = if is_dir {
-        rfd::FileDialog::new().pick_folder()
-    } else {
-        rfd::FileDialog::new().pick_file()
-    };
-    if let Some(picked) = picked {
-        let entries = collect_entries(&picked, is_dir);
-        if entries.is_empty() {
-            app.status = "No files to upload".to_string();
-            return;
-        }
-        let total = entries.iter().map(|e| e.file_size).sum::<u64>();
-        let dst_root = parse_dst_root(&app.dst_root);
-        app.upload.entries = entries.clone();
-        app.upload.total_bytes = total;
-        app.upload.sent_bytes = 0;
-        app.upload.current_entry = 0;
-        app.upload.message = String::new();
-        app.send(Command::BeginUpload {
-            dst_root,
-            entries,
-            all_or_nothing: if app.all_or_nothing { 1 } else { 0 },
-        });
-    }
-}
-
-/// Parses the destination root text field into path components.
-fn parse_dst_root(s: &str) -> Vec<String> {
-    s.split('/')
-        .filter(|c| !c.is_empty())
-        .map(|c| c.to_string())
-        .collect()
-}
-
-/// Recursively collects files under a local path into upload entries.
-/// For a single file, returns one entry with the file's name.
-fn collect_entries(path: &PathBuf, is_dir: bool) -> Vec<UploadEntry> {
-    let mut out: Vec<UploadEntry> = Vec::new();
-    if !is_dir {
-        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".to_string());
-        out.push(UploadEntry {
-            source_path: path.clone(),
-            path_components: vec![name],
-            file_size: size,
-        });
-        return out;
-    }
-    walk_dir(path, path, &mut out);
-    out
-}
-
 fn walk_dir(base: &PathBuf, dir: &PathBuf, out: &mut Vec<UploadEntry>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
@@ -470,6 +438,118 @@ fn walk_dir(base: &PathBuf, dir: &PathBuf, out: &mut Vec<UploadEntry>) {
             }
         }
     }
+}
+
+/// Stages a batch of dropped files/directories for confirmation in the browser
+/// view. Dropped files land directly under the current directory; dropped
+/// directories keep their top-level name (contents go to <current>/<dir>/...).
+/// Nothing is sent to the daemon until the user confirms in the dialog.
+fn handle_drops(app: &mut App, roots: &[PathBuf]) {
+    if app.view != View::Browser {
+        app.status = "Switch to the browser view to upload dropped files".to_string();
+        return;
+    }
+    if app.upload.active {
+        app.status = "An upload is already in progress; cancel it first".to_string();
+        return;
+    }
+    let mut entries: Vec<UploadEntry> = Vec::new();
+    for root in roots {
+        entries.extend(collect_drop_entries(root));
+    }
+    // Dedupe by destination path (the daemon does not check intra-request
+    // duplicates): dropping the same folder twice, or a folder and a file it
+    // contains, must upload each file once. First occurrence wins.
+    let mut seen: HashSet<Vec<String>> = HashSet::new();
+    entries.retain(|e| {
+        let dest: Vec<String> = app.current_path.iter().cloned().chain(e.path_components.iter().cloned()).collect();
+        seen.insert(dest)
+    });
+    if entries.is_empty() {
+        app.status = "No files to upload".to_string();
+        return;
+    }
+    let total_bytes = entries.iter().map(|e| e.file_size).sum::<u64>();
+    app.pending_drop = Some(PendingDrop {
+        roots: roots.to_vec(),
+        entries,
+        total_bytes,
+        // Default off; the user opts in via the checkbox in the confirm dialog.
+        all_or_nothing: false,
+    });
+}
+
+/// Collects upload entries for one dropped path. A file becomes a single entry
+/// named after itself (lands directly under the destination). A directory keeps
+/// its top-level name: every contained file lands under <destination>/<dir>/... .
+fn collect_drop_entries(root: &PathBuf) -> Vec<UploadEntry> {
+    if !root.is_dir() {
+        let size = std::fs::metadata(root).map(|m| m.len()).unwrap_or(0);
+        let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".to_string());
+        return vec![UploadEntry {
+            source_path: root.clone(),
+            path_components: vec![name],
+            file_size: size,
+        }];
+    }
+    let dir_name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dir".to_string());
+    let mut out: Vec<UploadEntry> = Vec::new();
+    walk_dir(root, root, &mut out);
+    for e in &mut out {
+        e.path_components.insert(0, dir_name.clone());
+    }
+    out
+}
+
+/// The drag-and-drop confirmation panel. Shows the staged batch (count, size,
+/// dropped roots), the destination (current directory), an all-or-nothing
+/// checkbox, and Upload / Cancel buttons. Only on Upload is a single atomic
+/// BeginUpload session sent; Cancel discards the batch without sending anything.
+fn draw_pending_drop_dialog(ui: &mut egui::Ui, app: &mut App) {
+    let Some(pending) = app.pending_drop.as_ref() else { return };
+    // Copy out everything we need so the immutable borrow of pending_drop ends
+    // before any mutation below.
+    let n_files = pending.entries.len();
+    let total_bytes = pending.total_bytes;
+    let roots: Vec<String> = pending.roots.iter().map(|r| r.display().to_string()).collect();
+
+    ui.add_space(10.0);
+    ui.group(|ui| {
+        ui.heading(format!("Upload {} files ({} bytes)", n_files, fmt_bytes(total_bytes)));
+        let dest = if app.current_path.is_empty() { "/".to_string() } else { format!("/{}", app.current_path.join("/")) };
+        ui.label(format!("Destination: {}", dest));
+        ui.label("Dropped items:");
+        for r in &roots {
+            ui.label(format!("  \u{2022} {}", r));
+        }
+        // all-or-nothing applies to every file of this batch (per-file column
+        // on each fs row the daemon creates).
+        if let Some(p) = app.pending_drop.as_mut() {
+            ui.checkbox(&mut p.all_or_nothing, "all-or-nothing");
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.button("Upload").clicked() {
+            let Some(p) = app.pending_drop.take() else { return };
+            // Prime the upload-progress state; the existing event handlers
+            // (BeginUploadOk -> UploadFiles, progress, commit) take over from
+            // here.
+            app.upload.entries = p.entries.clone();
+            app.upload.total_bytes = p.total_bytes;
+            app.upload.sent_bytes = 0;
+            app.upload.current_entry = 0;
+            app.upload.message = String::new();
+            app.send(Command::BeginUpload {
+                dst_root: app.current_path.clone(),
+                entries: p.entries,
+                all_or_nothing: if p.all_or_nothing { 1 } else { 0 },
+            });
+        }
+        if ui.button("Cancel").clicked() {
+            app.pending_drop = None;
+            app.status = "Upload cancelled".to_string();
+        }
+    });
 }
 
 fn draw_admin(ui: &mut egui::Ui, app: &mut App) {

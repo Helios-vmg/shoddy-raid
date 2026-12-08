@@ -208,7 +208,11 @@ pub fn spawn_worker(
                             // complete when a single stream delivers its full declared size, so one
                             // call per entry is required (not one call per chunk). Memory stays ~3 MiB
                             // regardless of file size — files larger than RAM can be uploaded.
-                            let resp = stream_upload_file(&mut c.pool(), &entry.source_path, session_id.clone(), idx as u32, &tok).await;
+                            // Live progress: the reader thread reports cumulative bytes per chunk;
+                            // offset by the sizes of earlier entries so the UI bar tracks the whole
+                            // batch (a single large file updates continuously, not just at the end).
+                            let entry_offset: u64 = entries[..idx].iter().map(|e| e.file_size).sum();
+                            let resp = stream_upload_file(&mut c.pool(), &entry.source_path, session_id.clone(), idx as u32, &tok, Some(evt_tx.clone()), entry_offset).await;
                             match resp {
                                 Ok(w) => {
                                     evt_tx.send(Event::WriteFileOk {

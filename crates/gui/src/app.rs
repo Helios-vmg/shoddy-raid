@@ -5,6 +5,7 @@ use crate::beacon;
 use crate::config;
 use crate::messages::{Command, Event, UploadEntry};
 use daemon::pb;
+use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 
 /// The full UI state. Owns the command/event channel ends, the session, the
@@ -47,6 +48,8 @@ pub struct App {
     pub entries: Vec<pb::ListDirectoryEntry>,
     // Upload
     pub upload: UploadState,
+    /// Dropped files/directories awaiting confirmation (browser view only).
+    pub pending_drop: Option<PendingDrop>,
     // Scrub
     pub scrub_result: Option<String>,
     // Admin
@@ -66,16 +69,19 @@ pub struct App {
     // Input buffers
     pub login_user: String,
     pub login_pass: String,
-    pub dst_root: String,
-    pub all_or_nothing: bool,
     pub new_user: String,
     pub new_user_pass: String,
     pub new_group: String,
     pub change_old: String,
     pub change_new: String,
     pub scrub_dry_run: bool,
+    /// Number of commands sent to the worker that have not yet received their
+    /// terminal event. While > 0, `ui` keeps requesting repaints so results
+    /// (pool details, delete, list, ...) appear without needing mouse input.
+    pub pending_ops: usize,
 }
 
+#[derive(PartialEq)]
 pub enum View {
     Login,
     Browser,
@@ -104,6 +110,22 @@ impl UploadState {
             message: String::new(),
         }
     }
+}
+
+/// A batch of files/directories dropped from the OS file manager, staged for
+/// user confirmation before a single atomic upload is started (see the
+/// confirmation dialog in `ui`). Nothing is sent to the daemon until the user
+/// clicks Upload.
+pub struct PendingDrop {
+    /// The top-level paths that were dropped (shown in the confirm dialog).
+    pub roots: Vec<PathBuf>,
+    /// All files to upload, with destination components relative to dst_root
+    /// (the current browser directory).
+    pub entries: Vec<UploadEntry>,
+    pub total_bytes: u64,
+    /// all-or-nothing for this batch; applied per-file on every fs row the
+    /// daemon creates for it.
+    pub all_or_nothing: bool,
 }
 
 impl App {
@@ -137,6 +159,7 @@ impl App {
             current_path: Vec::new(),
             entries: Vec::new(),
             upload: UploadState::idle(),
+            pending_drop: None,
             scrub_result: None,
             users: Vec::new(),
             groups: Vec::new(),
@@ -151,19 +174,22 @@ impl App {
             status: String::new(),
             login_user: String::new(),
             login_pass: String::new(),
-            dst_root: String::new(),
-            all_or_nothing: false,
             new_user: String::new(),
             new_user_pass: String::new(),
             new_group: String::new(),
             change_old: String::new(),
             change_new: String::new(),
             scrub_dry_run: true,
+            pending_ops: 0,
         }
     }
 
-    pub fn send(&self, cmd: Command) {
-        self.cmd_tx.send(cmd).ok();
+    /// Sends a command to the worker and marks it in-flight. The matching
+    /// terminal event (see `is_terminal`) decrements `pending_ops`.
+    pub fn send(&mut self, cmd: Command) {
+        if self.cmd_tx.send(cmd).is_ok() {
+            self.pending_ops += 1;
+        }
     }
 
     /// Restarts the beacon listener on `port` (stopping the previous thread)
@@ -187,6 +213,18 @@ impl App {
         beacon::spawn_listener(port, tx, stop);
     }
 
+    /// True if `evt` is the final answer to a command sent via `send()`.
+    /// Progress events (UploadProgress, and per-entry WriteFileOk completions
+    /// that are not the commit) arrive mid-command and must NOT decrement the
+    /// in-flight counter — only the terminal event does.
+    fn is_terminal(evt: &Event) -> bool {
+        match evt {
+            Event::WriteFileOk { committed, .. } => *committed,
+            Event::UploadProgress { .. } => false,
+            _ => true,
+        }
+    }
+
     /// Polls the event channels and applies events to state. Also folds in
     /// any daemons discovered by the beacon listener thread since last frame.
     pub fn poll_events(&mut self) {
@@ -196,6 +234,12 @@ impl App {
             }
         }
         while let Ok(evt) = self.evt_rx.try_recv() {
+            // A terminal event is the final answer to one sent command; it
+            // clears that command's in-flight slot. Progress events (and
+            // per-entry WriteFileOk completions) are not terminal.
+            if Self::is_terminal(&evt) {
+                self.pending_ops = self.pending_ops.saturating_sub(1);
+            }
             match evt {
                 Event::ConnectOk { endpoint } => {
                     self.daemon_url = Some(endpoint);
@@ -263,6 +307,13 @@ impl App {
                         self.send(Command::ListDir { path: self.current_path.clone() });
                     } else if complete {
                         self.upload.current_entry += 1;
+                    }
+                }
+                // Live progress from the reader thread (per chunk). Absolute for
+                // the session (earlier entries already offset in), so assign.
+                Event::UploadProgress { bytes_sent } => {
+                    if self.upload.active {
+                        self.upload.sent_bytes = bytes_sent;
                     }
                 }
                 Event::WriteFileErr { message } => {
