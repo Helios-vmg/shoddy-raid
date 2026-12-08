@@ -67,13 +67,58 @@ pub fn with_session<T>(message: T, token: &str) -> tonic::Request<T> {
     request
 }
 
-/// Wraps a single chunk into a client-streaming Request carrying the session
-/// token metadata. Used to drive the WriteUploadFile RPC (one call per file).
-pub fn with_session_stream<T>(message: T, token: &str) -> tonic::Request<tokio_stream::Iter<std::vec::IntoIter<T>>> {
+/// Builds a client-streaming Request for the WriteUploadFile RPC that yields
+/// chunks from `rx` one at a time. All of an entry's chunks are streamed in ONE
+/// call so the server sees the full file in a single stream (its "received ==
+/// declared size" check only passes then).
+pub fn upload_stream(rx: tokio::sync::mpsc::Receiver<daemon::pb::WriteUploadFileChunk>, token: &str) -> tonic::Request<tokio_stream::wrappers::ReceiverStream<daemon::pb::WriteUploadFileChunk>> {
     let mut map = MetadataMap::new();
     map.insert("shoddyraid-session", token.parse().unwrap());
-    let stream = tokio_stream::iter(vec![message]);
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let mut request = tonic::Request::new(stream);
     *request.metadata_mut() = map;
     request
+}
+
+/// Streams `path` to the daemon as ONE WriteUploadFile RPC, reading ≤1 MiB
+/// chunks from disk on demand. A background thread feeds a bounded channel (2
+/// in flight), so client memory stays ~3 MiB regardless of file size — files
+/// larger than RAM can be uploaded without buffering them whole.
+pub async fn stream_upload_file(
+    pool: &mut daemon::pb::pool_service_client::PoolServiceClient<Channel>,
+    path: &std::path::Path,
+    session_id: String,
+    entry_index: u32,
+    token: &str,
+) -> Result<daemon::pb::WriteUploadFileResult> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("Failed to open {}: {}", path.display(), e))?;
+
+    // Bounded channel: the reader blocks when 2 chunks are queued, so we never
+    // hold more than ~3 MiB in memory no matter how large the file is.
+    let (tx, rx) = tokio::sync::mpsc::channel::<daemon::pb::WriteUploadFileChunk>(2);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(file);
+        loop {
+            let mut buf = vec![0u8; 1024 * 1024];
+            match reader.read(&mut buf) {
+                Ok(0) => break, // EOF
+                Ok(n) => {
+                    buf.truncate(n);
+                    if tx.blocking_send(daemon::pb::WriteUploadFileChunk {
+                        session_id: session_id.clone(),
+                        entry_index,
+                        data: buf,
+                    }).is_err() {
+                        break; // consumer dropped (RPC ended/failed); stop reading
+                    }
+                }
+                Err(_) => break, // read error: end the stream early (server releases)
+            }
+        }
+    });
+
+    let resp = pool.write_upload_file(upload_stream(rx, token)).await?;
+    Ok(resp.into_inner())
 }

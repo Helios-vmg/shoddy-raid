@@ -21,12 +21,12 @@
 use anyhow::Result;
 use daemon::pb;
 use eframe::egui;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 
 mod client;
-use client::{with_session, with_session_stream};
+use client::{stream_upload_file, with_session};
 
 // ---------------------------------------------------------------------------
 // Commands sent from the UI to the background worker.
@@ -330,47 +330,29 @@ fn spawn_worker(
                         let Some(c) = client.as_ref() else { continue };
                         let tok = token.clone().unwrap_or_default();
                         for (idx, entry) in entries.iter().enumerate() {
-                            // Read the local file and stream it in ≤1 MiB chunks.
-                            let file = std::fs::File::open(&entry.source_path).ok();
-                            if file.is_none() {
-                                evt_tx.send(Event::WriteFileErr {
-                                    message: format!("Failed to open {}", entry.source_path.display()),
-                                }).ok();
-                                break;
-                            }
-                            let file = file.unwrap();
-                            let mut reader = std::io::BufReader::new(file);
-                            let mut buf = vec![0u8; 1024 * 1024];
-                            loop {
-                                let n = reader.read(&mut buf).ok().unwrap_or(0);
-                                if n == 0 {
-                                    break;
+                            // Stream the file to the daemon in ONE WriteUploadFile RPC, reading
+                            // ≤1 MiB chunks from disk on demand. The server only considers an entry
+                            // complete when a single stream delivers its full declared size, so one
+                            // call per entry is required (not one call per chunk). Memory stays ~3 MiB
+                            // regardless of file size — files larger than RAM can be uploaded.
+                            let resp = stream_upload_file(&mut c.pool(), &entry.source_path, session_id.clone(), idx as u32, &tok).await;
+                            match resp {
+                                Ok(w) => {
+                                    evt_tx.send(Event::WriteFileOk {
+                                        received_bytes: w.received_bytes,
+                                        complete: w.complete,
+                                        committed: w.committed,
+                                        files_committed: w.files_committed,
+                                        stored_bytes: w.stored_bytes,
+                                    }).ok();
+                                    if w.committed {
+                                        // Whole upload committed; stop.
+                                        return;
+                                    }
                                 }
-                                let data = buf[..n].to_vec();
-                                let resp = c.pool().write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
-                                    session_id: session_id.clone(),
-                                    entry_index: idx as u32,
-                                    data,
-                                }, &tok)).await;
-                                match resp {
-                                    Ok(r) => {
-                                        let w = r.into_inner();
-                                        evt_tx.send(Event::WriteFileOk {
-                                            received_bytes: w.received_bytes,
-                                            complete: w.complete,
-                                            committed: w.committed,
-                                            files_committed: w.files_committed,
-                                            stored_bytes: w.stored_bytes,
-                                        }).ok();
-                                        if w.committed {
-                                            // Whole upload committed; stop.
-                                            return;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        evt_tx.send(Event::WriteFileErr { message: e.message().to_string() }).ok();
-                                        break;
-                                    }
+                                Err(e) => {
+                                    evt_tx.send(Event::WriteFileErr { message: e.to_string() }).ok();
+                                    break;
                                 }
                             }
                         }
@@ -958,8 +940,13 @@ fn draw_login(ui: &mut egui::Ui, app: &mut App) {
         // value is saved in the user config dir and reused on next launch.
         ui.horizontal(|ui| {
             ui.label("Beacon port:");
-            ui.text_edit_singleline(&mut app.beacon_port_text);
-            if ui.button("Apply").clicked() {
+            let resp = ui.text_edit_singleline(&mut app.beacon_port_text);
+            // Enter in the field applies the port (same as clicking Apply).
+            // egui drops focus on the frame Enter is pressed, so detect it via
+            // lost_focus() + key_pressed(Enter) — the documented idiom.
+            let enter_applied = resp.lost_focus()
+                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter));
+            if enter_applied || ui.button("Apply").clicked() {
                 match app.beacon_port_text.trim().parse::<u16>() {
                     Ok(port) => {
                         app.apply_beacon_port(port);
@@ -1011,11 +998,21 @@ fn draw_login(ui: &mut egui::Ui, app: &mut App) {
         ui.label("Username:");
         ui.text_edit_singleline(&mut app.login_user);
     });
+    let mut login_requested = false;
     ui.horizontal(|ui| {
         ui.label("Password:");
-        ui.text_edit_singleline(&mut app.login_pass);
+        let resp = ui.text_edit_singleline(&mut app.login_pass);
+        // Enter in the password field attempts login (same as clicking Login).
+        // egui drops focus on the frame Enter is pressed, so detect it via
+        // lost_focus() + key_pressed(Enter) — the documented idiom.
+        if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+            login_requested = true;
+        }
     });
     if ui.button("Login").clicked() {
+        login_requested = true;
+    }
+    if login_requested {
         // Connect (or reconnect) to the selected daemon first; commands are
         // processed in order, so Login runs against the new client.
         let selected = app.discovered_daemons.get(app.selected_daemon).cloned();

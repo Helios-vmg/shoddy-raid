@@ -859,6 +859,7 @@ impl PoolService for DaemonState {
         // superblocks to disk.
         async fn process_chunk(
             self_: &DaemonState,
+            session_id: &str,
             chunk: pb::WriteUploadFileChunk,
             entry_index: usize,
             file_size: u64,
@@ -882,26 +883,41 @@ impl PoolService for DaemonState {
                 let buf = sb_buffer[..logical_superblock_size as usize].to_vec();
                 let sb_id = superblock_ids[*sb_index];
                 let mut raid = self_.raid.lock().await;
-                raid.write_superblock(sb_id, buf)
-                    .map_err(|e| anyhow::anyhow!("Failed to write superblock: {}", e))?;
+                if let Err(e) = raid.write_superblock(sb_id, buf) {
+                    // Release the reservation so a failed write doesn't leak it
+                    // (a leaked reservation blocks all future uploads until reset).
+                    drop(raid);
+                    let mut uploads = self_.uploads.write().await;
+                    uploads.release(session_id);
+                    return Err(anyhow::anyhow!("Failed to write superblock: {}", e));
+                }
+                // (bounds-check / entry-mismatch errors are handled by the caller,
+                // which releases the reservation before returning.)
                 *sb_index += 1;
                 sb_buffer.drain(..logical_superblock_size as usize);
             }
             Ok(())
         }
 
-        process_chunk(self, first, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index)
-            .await
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if let Err(e) = process_chunk(self, &session_id, first, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
+            // Any failure here (bounds check, mismatch, write error) must release
+            // the reservation so it isn't leaked.
+            let mut uploads = self.uploads.write().await;
+            uploads.release(&session_id);
+            return Err(Status::invalid_argument(e.to_string()));
+        }
 
         // Process remaining chunks.
         loop {
             let msg = stream.message().await;
             match msg {
                 Ok(Some(chunk)) => {
-                    process_chunk(self, chunk, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index)
-                        .await
-                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                    if let Err(e) = process_chunk(self, &session_id, chunk, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
+                        // Any failure here must release the reservation so it isn't leaked.
+                        let mut uploads = self.uploads.write().await;
+                        uploads.release(&session_id);
+                        return Err(Status::invalid_argument(e.to_string()));
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -928,8 +944,14 @@ impl PoolService for DaemonState {
         if !sb_buffer.is_empty() {
             let sb_id = superblock_ids[sb_index];
             let mut raid = self.raid.lock().await;
-            raid.write_superblock(sb_id, sb_buffer)
-                .map_err(|e| Status::internal(format!("Failed to write superblock: {}", e)))?;
+            if let Err(e) = raid.write_superblock(sb_id, sb_buffer) {
+                // Release the reservation so a failed write doesn't leak it
+                // (a leaked reservation blocks all future uploads until reset).
+                drop(raid);
+                let mut uploads = self.uploads.write().await;
+                uploads.release(&session_id);
+                return Err(Status::internal(format!("Failed to write superblock: {}", e)));
+            }
         }
 
         // Finalize the entry's hash and mark it complete. If it is the last
@@ -1314,9 +1336,12 @@ pub async fn run(config: config::DaemonConfig) -> Result<()> {
 
     println!("Daemon listening on {}", addr);
 
-    // Set max decoding message size to accommodate 1 MiB streaming chunks.
+    // Max decoded message size must exceed a full upload chunk (1 MiB of data)
+    // PLUS the per-message overhead (session_id, entry_index, field tags), which
+    // pushes each message to ~1.05 MiB — so a 1 MiB cap rejects every real chunk.
+    // Allow generous headroom while still bounding memory per message.
     let pool_svc = PoolServiceServer::new(state.clone())
-        .max_decoding_message_size(1024 * 1024);
+        .max_decoding_message_size(8 * 1024 * 1024);
     let auth_svc = AuthServiceServer::new(state.clone());
 
     // Build the tonic TLS config (and the cert PEM for beacon advertising)
