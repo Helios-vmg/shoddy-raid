@@ -226,6 +226,17 @@ impl LibSRaid {
         Ok(hash)
     }
 
+    /// Writes a single superblock's data to the pool disks (computing parity
+    /// and per-subblock hashes). Used by the daemon's upload path to write
+    /// reserved superblocks as chunks arrive. The data is padded to the
+    /// logical superblock size; the read path takes the first `needed` bytes.
+    pub fn write_superblock(&mut self, superblock_id: u64, data: Vec<u8>) -> Result<()> {
+        let geom = db::get_geometry(&self.db_path)?;
+        let mut disk_files = db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)?;
+        crate::disk::write_superblock(superblock_id, data, &geom, &mut disk_files)?;
+        Ok(())
+    }
+
     /// Returns the IDs of the superblocks assigned to a file, in file order.
     pub fn file_superblocks(&mut self, destination: &Path) -> Result<Vec<u64>> {
         let path_components: Vec<&str> = destination

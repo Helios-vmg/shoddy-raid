@@ -25,7 +25,7 @@ CLI selective scrub,❌,design doc lists integrity check on some selection of fi
 daemon mode,✅,crates/daemon gRPC server on configurable TCP endpoint with TLS; PoolService (Info ReadFile AddFile AddDirectory DeleteFile Scrub FileMetadata ReadFileStatus) + AuthService (users groups named per-RPC string permissions enforced per session at login time); SelectiveScrub returns not-implemented; certs via certgen crate set by JSON config
 FUSE interface,❌,implement a FUSE interface so the pool can be read by standard file methods
 web,✅,implement a web interface that connects to the daemon
-GUI,❌,implement a cross-platform GUI to interact with the pool
+GUI,✅,implement a cross-platform GUI to interact with the pool
 scenario 1 test,✅,pool_scenarios.rs scenario_1_multiple_rounds_stay_intact
 scenario 2 test,✅,pool_scenarios.rs scenario_2_disk_replaced_with_blank
 scenario 2b test,✅,pool_scenarios.rs scenario_2b_parity_disk_replaced_with_blank

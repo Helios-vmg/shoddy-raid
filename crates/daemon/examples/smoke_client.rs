@@ -23,6 +23,17 @@ fn with_session<T>(message: T, token: &str) -> tonic::Request<T> {
     request
 }
 
+/// Wraps a single chunk into a client-streaming Request carrying the session
+/// token metadata. Used to drive the WriteUploadFile RPC (one call per file).
+fn with_session_stream<T>(message: T, token: &str) -> tonic::Request<tokio_stream::Iter<std::vec::IntoIter<T>>> {
+    let mut map = MetadataMap::new();
+    map.insert("shoddyraid-session", token.parse().unwrap());
+    let stream = tokio_stream::iter(vec![message]);
+    let mut request = tonic::Request::new(stream);
+    *request.metadata_mut() = map;
+    request
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let endpoint_str = std::env::args().nth(1).unwrap_or_else(|| "http://127.0.0.1:9000".to_string());
@@ -59,11 +70,13 @@ async fn main() -> Result<()> {
     let resp = auth.list_permissions(with_session(pb::ListPermissionsRequest {}, &token)).await?;
     let perms = resp.into_inner().permissions;
     assert_eq!(perms.first(), Some(&"*".to_string()), "wildcard must be listed first");
-    assert_eq!(perms.len(), 25, "expected wildcard + 24 grantable RPC names");
+    assert_eq!(perms.len(), 26, "expected wildcard + 25 grantable RPC names");
     assert!(!perms.iter().any(|p| p == "AuthService/ChangeOwnPassword"),
         "ungated ChangeOwnPassword must not be a grantable permission");
     assert!(perms.iter().any(|p| p == "AuthService/ChangePassword"),
         "gated admin ChangePassword must be a grantable permission");
+    assert!(perms.iter().any(|p| p == "PoolService/Upload"),
+        "single upload permission must be a grantable permission");
     println!("LIST_PERMISSIONS: {} entries ({} shown)", perms.len(), &perms[..3].join(","));
 
     // 1. Info (requires PoolService/Info — granted by root's full permission list).
@@ -272,6 +285,159 @@ async fn main() -> Result<()> {
     let err = pool.info(with_session(pb::InfoRequest {}, &bob_token2)).await.unwrap_err();
     println!("LOGOUT: bob (logged out) Info -> code={:?} message={:?}", err.code(), err.message());
     assert_eq!(err.code(), tonic::Code::Unauthenticated, "expected unauthenticated after logout");
+
+    // 10. Atomic upload session protocol (all gated by the single
+    // "PoolService/Upload" permission, which root's "*" grants).
+    //
+    // 10a. Upload a small nested structure over BeginUpload + per-file
+    // WriteUploadFile streams. The daemon auto-commits when the last entry
+    // completes; the final WriteUploadFile result carries committed=true.
+    let begin = pool.begin_upload(with_session(pb::BeginUploadRequest {
+        dst_root: vec!["up".to_string()],
+        entries: vec![
+            pb::UploadEntry { path_components: vec!["a.txt".to_string()], file_size: 5 },
+            pb::UploadEntry { path_components: vec!["sub".to_string(), "b.txt".to_string()], file_size: 3 },
+        ],
+        all_or_nothing: 0,
+    }, &token)).await?.into_inner();
+    assert!(!begin.committed, "non-empty upload must not commit at Begin");
+    let session_id = begin.session_id;
+    println!("UPLOAD: began session {} (logical_sb={})", &session_id[..8], begin.logical_superblock_size);
+
+    // Write entry 0 ("a.txt", 5 bytes "hello").
+    let r0 = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
+        session_id: session_id.clone(),
+        entry_index: 0,
+        data: b"hello".to_vec(),
+    }, &token)).await?.into_inner();
+    println!("UPLOAD: entry 0 -> received={} complete={} committed={}", r0.received_bytes, r0.complete, r0.committed);
+    assert!(r0.complete, "entry 0 must be complete");
+    assert!(!r0.committed, "entry 0 is not the last entry, must not commit yet");
+
+    // Write entry 1 ("sub/b.txt", 3 bytes "xyz"). This completes the last
+    // entry, so the daemon must auto-commit the whole upload.
+    let r1 = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
+        session_id: session_id.clone(),
+        entry_index: 1,
+        data: b"xyz".to_vec(),
+    }, &token)).await?.into_inner();
+    println!("UPLOAD: entry 1 -> received={} complete={} committed={} files={} bytes={}",
+        r1.received_bytes, r1.complete, r1.committed, r1.files_committed, r1.stored_bytes);
+    assert!(r1.complete, "entry 1 must be complete");
+    assert!(r1.committed, "last entry must trigger auto-commit");
+    assert_eq!(r1.files_committed, 2, "two files committed");
+    assert_eq!(r1.stored_bytes, 8, "8 bytes stored");
+
+    // Verify the committed structure is visible and reads back correctly.
+    let resp = pool.list_directory(with_session(pb::ListDirectoryRequest {
+        path_components: vec!["up".to_string()],
+    }, &token)).await?.into_inner();
+    let names = resp.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    println!("UPLOAD: list up/ -> {}", names.join(","));
+    assert!(names.contains(&"a.txt".to_string()), "a.txt must be visible after commit");
+    assert!(names.contains(&"sub".to_string()), "sub dir must be visible after commit");
+
+    let resp = pool.list_directory(with_session(pb::ListDirectoryRequest {
+        path_components: vec!["up".to_string(), "sub".to_string()],
+    }, &token)).await?.into_inner();
+    let names = resp.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    println!("UPLOAD: list up/sub -> {}", names.join(","));
+    assert!(names.contains(&"b.txt".to_string()), "b.txt must be visible after commit");
+
+    // Read back a.txt and verify content + hash.
+    let mut stream = pool.read_file(with_session(pb::ReadFileRequest {
+        path_components: vec!["up".to_string(), "a.txt".to_string()],
+    }, &token)).await?.into_inner();
+    let mut data = Vec::new();
+    let mut final_status = None;
+    while let Some(chunk) = stream.message().await? {
+        if chunk.r#final {
+            final_status = Some(chunk);
+        } else {
+            data.extend_from_slice(&chunk.data);
+        }
+    }
+    assert_eq!(data, b"hello".to_vec(), "a.txt content must round-trip");
+    assert!(final_status.unwrap().whole_file_hash_match, "a.txt hash must match");
+    println!("UPLOAD: read back up/a.txt = {:?} (hash match)", data);
+
+    // 10b. Conflict: a second BeginUpload on an overlapping path must fail with
+    // ALREADY_EXISTS while the first session's reservation is still held.
+    let err = pool.begin_upload(with_session(pb::BeginUploadRequest {
+        dst_root: vec!["up".to_string()],
+        entries: vec![pb::UploadEntry { path_components: vec!["a.txt".to_string()], file_size: 1 }],
+        all_or_nothing: 0,
+    }, &token)).await.unwrap_err();
+    println!("UPLOAD: conflict on up/a.txt -> code={:?} message={:?}", err.code(), err.message());
+    assert_eq!(err.code(), tonic::Code::AlreadyExists, "overlapping path must be rejected");
+
+    // 10c. Abort releases the reservation: after aborting a fresh session, a
+    // second BeginUpload on the same path succeeds.
+    let begin = pool.begin_upload(with_session(pb::BeginUploadRequest {
+        dst_root: vec!["up2".to_string()],
+        entries: vec![pb::UploadEntry { path_components: vec!["c.txt".to_string()], file_size: 4 }],
+        all_or_nothing: 0,
+    }, &token)).await?.into_inner();
+    let sid2 = begin.session_id;
+    pool.abort_upload(with_session(pb::AbortUploadRequest { session_id: sid2.clone() }, &token)).await?;
+    println!("UPLOAD: aborted session {}", &sid2[..8]);
+    let begin = pool.begin_upload(with_session(pb::BeginUploadRequest {
+        dst_root: vec!["up2".to_string()],
+        entries: vec![pb::UploadEntry { path_components: vec!["c.txt".to_string()], file_size: 4 }],
+        all_or_nothing: 0,
+    }, &token)).await?.into_inner();
+    assert!(!begin.committed, "non-empty upload must not commit at Begin");
+    let sid3 = begin.session_id;
+    // Complete it so the pool is left consistent.
+    let r = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
+        session_id: sid3.clone(),
+        entry_index: 0,
+        data: b"data".to_vec(),
+    }, &token)).await?.into_inner();
+    assert!(r.committed, "single-entry upload must commit on completion");
+    println!("UPLOAD: up2/c.txt committed after abort+retry");
+
+    // 10d. Zero-byte entry: an upload whose only entry is empty commits at
+    // Begin time (committed=true, nothing to write).
+    let begin = pool.begin_upload(with_session(pb::BeginUploadRequest {
+        dst_root: vec!["up3".to_string()],
+        entries: vec![pb::UploadEntry { path_components: vec!["empty.txt".to_string()], file_size: 0 }],
+        all_or_nothing: 0,
+    }, &token)).await?.into_inner();
+    println!("UPLOAD: zero-byte upload committed={} files={}", begin.committed, begin.files_committed);
+    assert!(begin.committed, "zero-byte upload must commit at Begin");
+    assert_eq!(begin.files_committed, 1, "one zero-byte file committed");
+
+    // 10e. Early clean end: a stream that ends before the declared size must
+    // fail and release the reservation (a subsequent BeginUpload on the same
+    // path succeeds).
+    let begin = pool.begin_upload(with_session(pb::BeginUploadRequest {
+        dst_root: vec!["up4".to_string()],
+        entries: vec![pb::UploadEntry { path_components: vec!["d.txt".to_string()], file_size: 10 }],
+        all_or_nothing: 0,
+    }, &token)).await?.into_inner();
+    let sid4 = begin.session_id;
+    let err = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
+        session_id: sid4.clone(),
+        entry_index: 0,
+        data: b"short".to_vec(), // only 5 of 10 bytes
+    }, &token)).await.unwrap_err();
+    println!("UPLOAD: early end -> code={:?} message={:?}", err.code(), err.message());
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "early end must fail");
+    // Reservation released: retry succeeds.
+    let begin = pool.begin_upload(with_session(pb::BeginUploadRequest {
+        dst_root: vec!["up4".to_string()],
+        entries: vec![pb::UploadEntry { path_components: vec!["d.txt".to_string()], file_size: 10 }],
+        all_or_nothing: 0,
+    }, &token)).await?.into_inner();
+    let sid5 = begin.session_id;
+    let r = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
+        session_id: sid5.clone(),
+        entry_index: 0,
+        data: b"0123456789".to_vec(),
+    }, &token)).await?.into_inner();
+    assert!(r.committed, "retry must commit");
+    println!("UPLOAD: up4/d.txt committed after early-end retry");
 
     println!("ALL CHECKS PASSED");
     Ok(())

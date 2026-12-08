@@ -25,9 +25,16 @@ impl DaemonClient {
             // TLS: use the cert PEM as CA certificate.
             let cert_pem = tls_cert_pem
                 .ok_or_else(|| anyhow::anyhow!("TLS endpoint requires cert PEM but none provided"))?;
+            // Verify against the host we actually connect to, not a hardcoded
+            // name, so remote daemons verify correctly.
+            let domain = endpoint
+                .rsplit_once("://")
+                .and_then(|(_, rest)| rest.split(':').next())
+                .unwrap_or("localhost")
+                .to_string();
             let tls = ClientTlsConfig::new()
                 .ca_certificate(tonic::transport::Certificate::from_pem(cert_pem))
-                .domain_name("localhost");
+                .domain_name(domain);
             Endpoint::from_shared(endpoint.to_string())?
                 .tls_config(tls)?
                 .connect()

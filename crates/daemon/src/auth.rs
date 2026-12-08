@@ -201,6 +201,10 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "PoolService/ReadFileStatus",
     "PoolService/Scrub",
     "PoolService/SelectiveScrub",
+    // Single permission gating the whole atomic upload session protocol
+    // (BeginUpload + WriteUploadFile + AbortUpload). There is no point in
+    // granting some of those RPCs without the others.
+    "PoolService/Upload",
 ];
 
 /// The special permission entry that grants every RPC.

@@ -3,10 +3,101 @@ pub mod config;
 
 use anyhow::{Context, Result};
 use libsraid::LibSRaid;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tonic::{Request, Response, Status, transport::Server};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+
+/// Metadata for a single file of an upload session: its destination path
+/// (relative to the pool root, i.e. dst_root ++ entry.path_components), its
+/// declared size, and the superblocks reserved for it (in file order).
+#[derive(Clone)]
+struct UploadEntryMeta {
+    path_components: Vec<String>,
+    file_size: u64,
+    superblock_ids: Vec<u64>,
+}
+
+/// The in-memory state of one active upload session. All pre-allocation
+/// (superblocks + directory structure) lives here and nowhere else — nothing
+/// is written to the database until the session commits. When the session ends
+/// (commit or abort) the coordinator releases its reservations so others can
+/// allocate them.
+struct UploadSession {
+    session_id: String,
+    entries: Vec<UploadEntryMeta>,
+    /// Indices of entries that have reached their declared size.
+    complete_entries: HashSet<usize>,
+    /// Indices of entries with an active WriteUploadFile stream (at most one).
+    active_streams: HashSet<usize>,
+    /// Finalized whole-file BLAKE3 hashes, keyed by entry index, filled in as
+    /// each entry's write stream completes. Consumed at commit.
+    finalized_hashes: HashMap<usize, String>,
+    /// The directory/file paths this session will create (prefixes absent from
+    /// the DB at Begin time). Existing directories are shared and not reserved.
+    reserved_paths: HashSet<Vec<String>>,
+    all_or_nothing: i64,
+    logical_superblock_size: u64,
+}
+
+impl UploadSession {
+    fn reserved_sb_ids(&self) -> impl Iterator<Item = u64> {
+        self.entries.iter().flat_map(|e| e.superblock_ids.iter().copied())
+    }
+}
+
+/// The centralized, in-memory source of truth for all active upload
+/// reservations. `reserved_sb_ids` is the union of every active session's
+/// superblocks; `reserved_paths` is the union of every active session's
+/// to-be-created paths. BeginUpload consults both (under the raid lock) so two
+/// concurrent uploads can never claim the same superblock or path.
+struct UploadCoordinator {
+    sessions: HashMap<String, UploadSession>,
+    reserved_sb_ids: HashSet<u64>,
+    reserved_paths: HashSet<Vec<String>>,
+}
+
+impl UploadCoordinator {
+    fn new() -> Self {
+        UploadCoordinator {
+            sessions: HashMap::new(),
+            reserved_sb_ids: HashSet::new(),
+            reserved_paths: HashSet::new(),
+        }
+    }
+
+    fn register(&mut self, session: UploadSession) {
+        for entry in &session.entries {
+            for sb in &entry.superblock_ids {
+                self.reserved_sb_ids.insert(*sb);
+            }
+        }
+        for p in &session.reserved_paths {
+            self.reserved_paths.insert(p.clone());
+        }
+        self.sessions.insert(session.session_id.clone(), session);
+    }
+
+    /// Removes a session and releases its reservations. Idempotent for
+    /// unknown/expired session IDs.
+    fn release(&mut self, session_id: &str) {
+        if let Some(s) = self.sessions.remove(session_id) {
+            for sb in s.reserved_sb_ids() {
+                self.reserved_sb_ids.remove(&sb);
+            }
+            for p in s.reserved_paths {
+                self.reserved_paths.remove(&p);
+            }
+        }
+    }
+}
+
+/// Result of committing an upload session.
+struct CommitStats {
+    files: u64,
+    stored_bytes: u64,
+}
 
 pub mod pb {
     tonic::include_proto!("shoddyraid");
@@ -45,6 +136,10 @@ pub struct DaemonState {
     /// ungated ChangeOwnPassword RPC to enforce self-only access (the caller
     /// may only change their own password).
     owners: Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>,
+    /// Centralized in-memory reservations for all active upload sessions.
+    /// All pre-allocation (superblocks + directory structure) lives here; the
+    /// database is untouched until a session commits.
+    uploads: Arc<tokio::sync::RwLock<UploadCoordinator>>,
 }
 
 impl DaemonState {
@@ -71,6 +166,7 @@ impl DaemonState {
             auth_conn: Arc::new(tokio::sync::Mutex::new(auth_conn)),
             perms: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
             owners: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            uploads: Arc::new(tokio::sync::RwLock::new(UploadCoordinator::new())),
         })
     }
 
@@ -561,6 +657,381 @@ impl PoolService for DaemonState {
             file_size,
         }))
     }
+
+    async fn begin_upload(
+        &self,
+        request: Request<pb::BeginUploadRequest>,
+    ) -> Result<Response<pb::BeginUploadResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/Upload").await?;
+        let req = request.into_inner();
+
+        let session_id = generate_token();
+
+        // Critical section: hold the raid lock (for DB reads) and the
+        // coordinator write lock (for reservation bookkeeping) together so that
+        // path/superblock checks and registration are atomic with respect to
+        // other BeginUpload calls and legacy add operations.
+        let mut raid = self.raid.lock().await;
+        let mut uploads = self.uploads.write().await;
+
+        // Read the pool geometry (logical superblock size) for sizing.
+        let logical_superblock_size = {
+            let tx = raid.conn().transaction().map_err(|e| Status::internal(e.to_string()))?;
+            let geom = libsraid::db::get_geometry_with_tx(&tx)
+                .map_err(|e| Status::internal(format!("Failed to read pool geometry: {}", e)))?;
+            let sz = geom.superblock_size();
+            if sz == 0 {
+                return Err(Status::internal("Invalid pool geometry: logical superblock size is zero"));
+            }
+            sz
+        };
+
+        let tx = raid.conn().transaction().map_err(|e| Status::internal(e.to_string()))?;
+        let mut reserved_paths: HashSet<Vec<String>> = HashSet::new();
+        let mut entries: Vec<UploadEntryMeta> = Vec::with_capacity(req.entries.len());
+        let mut total_superblocks: u64 = 0;
+
+        for entry in &req.entries {
+            let full_path: Vec<String> = req.dst_root.iter().cloned().chain(entry.path_components.iter().cloned()).collect();
+            let full_path_strs: Vec<&str> = full_path.iter().map(|s| s.as_str()).collect();
+
+            // The file itself must not exist in the pool.
+            if libsraid::db::file_exists_with_tx(&tx, &full_path_strs)
+                .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
+            {
+                return Err(Status::already_exists(format!(
+                    "Path '{}' already exists in the pool",
+                    path_from_components(&full_path_strs).display()
+                )));
+            }
+
+            // Every intermediate directory prefix must not be a file, and must
+            // not be claimed by another active session.
+            for i in 1..full_path.len() {
+                let prefix = full_path[..i].to_vec();
+                let prefix_strs: Vec<&str> = prefix.iter().map(|s| s.as_str()).collect();
+                if libsraid::db::file_exists_with_tx(&tx, &prefix_strs)
+                    .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
+                {
+                    return Err(Status::already_exists(format!(
+                        "Path '{}' already exists in the pool",
+                        path_from_components(&prefix_strs).display()
+                    )));
+                }
+                // Reserve the prefix only if it does not already exist as a
+                // directory in the pool (existing dirs are shared, not reserved).
+                if !libsraid::db::file_exists_with_tx(&tx, &prefix_strs)
+                    .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
+                {
+                    reserved_paths.insert(prefix);
+                }
+            }
+
+            // The full file path is always reserved (it must not exist).
+            reserved_paths.insert(full_path.clone());
+
+            // Check against other active sessions' reservations.
+            if uploads.reserved_paths.contains(&full_path) {
+                return Err(Status::already_exists(format!(
+                    "Path '{}' is already reserved by another active upload",
+                    path_from_components(&full_path_strs).display()
+                )));
+            }
+
+            let needed = entry.file_size.div_ceil(logical_superblock_size);
+            total_superblocks += needed;
+            entries.push(UploadEntryMeta {
+                path_components: full_path,
+                file_size: entry.file_size,
+                superblock_ids: Vec::new(),
+            });
+        }
+
+        // Reserve superblocks: pick free IDs from the DB, excluding those
+        // already reserved by other active sessions.
+        let free_ids = libsraid::db::get_free_superblocks_with_tx(&tx, total_superblocks as i64)
+            .map_err(|e| Status::resource_exhausted(format!("Not enough free superblocks: {}", e)))?;
+        let available = free_ids.iter().filter(|id| !uploads.reserved_sb_ids.contains(id)).count();
+        if available < total_superblocks as usize {
+            return Err(Status::resource_exhausted(
+                "Not enough free superblocks (some are reserved by other active uploads)",
+            ));
+        }
+
+        // Assign reserved superblocks to entries in order.
+        let mut sb_iter = free_ids.iter().filter(|id| !uploads.reserved_sb_ids.contains(id));
+        for entry in &mut entries {
+            let needed = entry.file_size.div_ceil(logical_superblock_size);
+            for _ in 0..needed {
+                entry.superblock_ids.push(*sb_iter.next().unwrap());
+            }
+        }
+
+        // If every entry is zero-byte, the upload is already complete: commit
+        // immediately (nothing to write) and release the reservation.
+        if entries.iter().all(|e| e.file_size == 0) {
+            drop(tx);
+            let empty_hashes: HashMap<usize, String> = HashMap::new();
+            let stats = commit_upload(&mut raid, &entries, &empty_hashes, req.all_or_nothing)
+                .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
+            return Ok(Response::new(pb::BeginUploadResponse {
+                session_id,
+                logical_superblock_size,
+                committed: true,
+                files_committed: stats.files,
+                stored_bytes: stats.stored_bytes,
+            }));
+        }
+
+        drop(tx);
+        let session = UploadSession {
+            session_id,
+            entries,
+            complete_entries: HashSet::new(),
+            active_streams: HashSet::new(),
+            finalized_hashes: HashMap::new(),
+            reserved_paths,
+            all_or_nothing: req.all_or_nothing,
+            logical_superblock_size,
+        };
+        let session_id = session.session_id.clone();
+        uploads.register(session);
+
+        Ok(Response::new(pb::BeginUploadResponse {
+            session_id,
+            logical_superblock_size,
+            committed: false,
+            files_committed: 0,
+            stored_bytes: 0,
+        }))
+    }
+
+    async fn write_upload_file(
+        &self,
+        request: Request<tonic::Streaming<pb::WriteUploadFileChunk>>,
+    ) -> Result<Response<pb::WriteUploadFileResult>, Status> {
+        self.require_permission(request.metadata(), "PoolService/Upload").await?;
+        let mut stream = request.into_inner();
+
+        // Read the first message to learn the session_id and entry_index.
+        let first = stream.message().await;
+        let first = match first {
+            Ok(Some(m)) => m,
+            Ok(None) => return Err(Status::invalid_argument("WriteUploadFile stream was empty")),
+            Err(e) => return Err(Status::cancelled(format!("Stream error: {}", e))),
+        };
+        let session_id = first.session_id.clone();
+        let entry_index = first.entry_index as usize;
+
+        // Fetch the entry metadata (file_size, superblock_ids) and register this
+        // stream as active for the entry (at most one active stream per entry).
+        let (file_size, superblock_ids, logical_superblock_size) = {
+            let mut uploads = self.uploads.write().await;
+            let session = uploads.sessions.get(&session_id);
+            if session.is_none() {
+                return Err(Status::not_found("Unknown upload session"));
+            }
+            let session = session.unwrap();
+            if session.active_streams.contains(&entry_index) {
+                return Err(Status::failed_precondition("Entry already has an active write stream"));
+            }
+            if entry_index >= session.entries.len() {
+                return Err(Status::invalid_argument("entry_index out of range"));
+            }
+            if session.complete_entries.contains(&entry_index) {
+                return Err(Status::failed_precondition("Entry is already complete"));
+            }
+            let meta = session.entries[entry_index].clone();
+            let logical_superblock_size = session.logical_superblock_size;
+            uploads.sessions.get_mut(&session_id).unwrap().active_streams.insert(entry_index);
+            (meta.file_size, meta.superblock_ids, logical_superblock_size)
+        };
+
+        // Process the stream: feed chunks to a local BLAKE3 hasher and write
+        // full logical superblocks to disk as they fill. The raid lock is taken
+        // only for the brief superblock writes, not for the whole stream.
+        let mut hasher = blake3::Hasher::new();
+        let mut received: u64 = 0;
+        let mut sb_buffer: Vec<u8> = Vec::new();
+        let mut sb_index: usize = 0;
+
+        // Process a single chunk: bounds-check, hash, buffer, and flush full
+        // superblocks to disk.
+        async fn process_chunk(
+            self_: &DaemonState,
+            chunk: pb::WriteUploadFileChunk,
+            entry_index: usize,
+            file_size: u64,
+            logical_superblock_size: u64,
+            superblock_ids: &[u64],
+            hasher: &mut blake3::Hasher,
+            received: &mut u64,
+            sb_buffer: &mut Vec<u8>,
+            sb_index: &mut usize,
+        ) -> Result<()> {
+            if chunk.entry_index as usize != entry_index {
+                return Err(anyhow::anyhow!("Chunk entry_index does not match stream entry"));
+            }
+            if *received + chunk.data.len() as u64 > file_size {
+                return Err(anyhow::anyhow!("Received more bytes than declared size"));
+            }
+            *received += chunk.data.len() as u64;
+            hasher.update(&chunk.data);
+            sb_buffer.extend_from_slice(&chunk.data);
+            while sb_buffer.len() >= logical_superblock_size as usize {
+                let buf = sb_buffer[..logical_superblock_size as usize].to_vec();
+                let sb_id = superblock_ids[*sb_index];
+                let mut raid = self_.raid.lock().await;
+                raid.write_superblock(sb_id, buf)
+                    .map_err(|e| anyhow::anyhow!("Failed to write superblock: {}", e))?;
+                *sb_index += 1;
+                sb_buffer.drain(..logical_superblock_size as usize);
+            }
+            Ok(())
+        }
+
+        process_chunk(self, first, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index)
+            .await
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        // Process remaining chunks.
+        loop {
+            let msg = stream.message().await;
+            match msg {
+                Ok(Some(chunk)) => {
+                    process_chunk(self, chunk, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index)
+                        .await
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    // Disconnect/cancel/transport failure: release the reservation.
+                    let mut uploads = self.uploads.write().await;
+                    uploads.release(&session_id);
+                    return Err(Status::cancelled(format!("Stream error: {}", e)));
+                }
+            }
+        }
+
+        // Stream ended cleanly. If the entry did not reach its declared size,
+        // this is an early end: release the reservation and fail.
+        if received != file_size {
+            let mut uploads = self.uploads.write().await;
+            uploads.release(&session_id);
+            return Err(Status::failed_precondition(format!(
+                "Upload stream ended early: received {} of {} bytes for entry {}",
+                received, file_size, entry_index
+            )));
+        }
+
+        // Flush any remaining partial superblock (padded by write_superblock).
+        if !sb_buffer.is_empty() {
+            let sb_id = superblock_ids[sb_index];
+            let mut raid = self.raid.lock().await;
+            raid.write_superblock(sb_id, sb_buffer)
+                .map_err(|e| Status::internal(format!("Failed to write superblock: {}", e)))?;
+        }
+
+        // Finalize the entry's hash and mark it complete. If it is the last
+        // incomplete entry, commit the whole upload.
+        let final_hash = hex::encode(hasher.finalize().as_bytes());
+        let (all_complete, all_or_nothing, entries) = {
+            let mut uploads = self.uploads.write().await;
+            let s = uploads.sessions.get_mut(&session_id).unwrap();
+            s.finalized_hashes.insert(entry_index, final_hash);
+            s.complete_entries.insert(entry_index);
+            s.active_streams.remove(&entry_index);
+            let all_complete = s.complete_entries.len() == s.entries.len();
+            (all_complete, s.all_or_nothing, s.entries.clone())
+        };
+
+        if all_complete {
+            let mut raid = self.raid.lock().await;
+            let finalized_hashes = {
+                let uploads = self.uploads.read().await;
+                uploads.sessions.get(&session_id).unwrap().finalized_hashes.clone()
+            };
+            let stats = commit_upload(&mut raid, &entries, &finalized_hashes, all_or_nothing)
+                .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
+            let mut uploads = self.uploads.write().await;
+            uploads.release(&session_id);
+            return Ok(Response::new(pb::WriteUploadFileResult {
+                received_bytes: received,
+                complete: true,
+                committed: true,
+                files_committed: stats.files,
+                stored_bytes: stats.stored_bytes,
+            }));
+        }
+
+        Ok(Response::new(pb::WriteUploadFileResult {
+            received_bytes: received,
+            complete: true,
+            committed: false,
+            files_committed: 0,
+            stored_bytes: 0,
+        }))
+    }
+
+    async fn abort_upload(
+        &self,
+        request: Request<pb::AbortUploadRequest>,
+    ) -> Result<Response<pb::AbortUploadResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/Upload").await?;
+        let req = request.into_inner();
+        let mut uploads = self.uploads.write().await;
+        uploads.release(&req.session_id);
+        Ok(Response::new(pb::AbortUploadResponse {}))
+    }
+}
+
+/// Commits an upload session: in a single DB transaction, creates a physical
+/// file record per entry (with its finalized BLAKE3 hash), assigns the
+/// pre-reserved superblocks, creates the directory structure, and inserts the
+/// fs entries. Atomic — either all entries are visible or none.
+fn commit_upload(
+    raid: &mut LibSRaid,
+    entries: &[UploadEntryMeta],
+    finalized_hashes: &HashMap<usize, String>,
+    all_or_nothing: i64,
+) -> Result<CommitStats> {
+    let tx = raid.conn().transaction()?;
+    let mut stored_bytes: u64 = 0;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let path_strs: Vec<&str> = entry.path_components.iter().map(|s| s.as_str()).collect();
+        let hash = finalized_hashes.get(&idx).map(|h| h.as_str()).unwrap_or("");
+
+        // Insert physical file record.
+        tx.execute(
+            "INSERT INTO physical_files (size, hash) VALUES (?1, ?2)",
+            (entry.file_size as i64, hash),
+        )?;
+        let physical_file_id = tx.last_insert_rowid();
+
+        // Assign the pre-reserved superblocks.
+        for (order, &sb_id) in entry.superblock_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE superblocks SET physical_file_id = ?1, file_order = ?2 WHERE id = ?3",
+                (physical_file_id, order as i64, sb_id as i64),
+            )?;
+        }
+
+        // Create intermediate directories and add the file entry.
+        let parent_id = libsraid::db::ensure_path(&tx, &path_strs)?;
+        tx.execute(
+            "INSERT INTO fs (name, parent, is_dir, is_virtual, file_id, all_or_nothing) VALUES (?1, ?2, 0, 0, ?3, ?4)",
+            (&path_strs[path_strs.len() - 1], parent_id, physical_file_id, all_or_nothing),
+        )?;
+
+        stored_bytes += entry.file_size;
+    }
+
+    tx.commit()?;
+    Ok(CommitStats {
+        files: entries.len() as u64,
+        stored_bytes,
+    })
 }
 
 /// Implements the AuthService gRPC trait.
@@ -848,20 +1319,21 @@ pub async fn run(config: config::DaemonConfig) -> Result<()> {
         .max_decoding_message_size(1024 * 1024);
     let auth_svc = AuthServiceServer::new(state.clone());
 
-    // Build the tonic TLS config from the daemon config's TLS settings.
-    let tls_config = config.build_tls_config()
+    // Build the tonic TLS config (and the cert PEM for beacon advertising)
+    // from the daemon config's TLS settings.
+    let (tls_config, tls_cert_pem) = config.build_tls_config()
         .with_context(|| "Failed to build TLS config")?;
 
     // Spawn the UDP beacon broadcast task. The beacon carries a JSON payload:
-    // {daemon_id, endpoint, tls, tls_cert_pem optional} so web servers can
-    // discover this daemon and connect (with TLS if `tls` is set). The web
-    // server combines `endpoint`'s port with the UDP source IP to build the
-    // browser-reachable URL.
+    // {daemon_id, endpoint, tls, tls_cert_pem} so clients (web server, GUI)
+    // can discover this daemon and connect — with TLS if `tls` is set, using
+    // the advertised cert PEM as their CA trust anchor. Clients combine
+    // `endpoint`'s port with the UDP source IP to build a reachable URL.
     let beacon_payload = serde_json::json!({
         "daemon_id": format!("daemon-{}", addr.port()),
         "endpoint": config.endpoint,
         "tls": tls_config.is_some(),
-        "tls_cert_pem": None::<String> // placeholder: cert PEM extraction deferred; web assumes plaintext or asks user
+        "tls_cert_pem": tls_cert_pem
     });
     let beacon_bytes = serde_json::to_vec(&beacon_payload)
         .context("Failed to serialize beacon payload")?;

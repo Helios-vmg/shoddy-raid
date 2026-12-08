@@ -68,11 +68,12 @@ impl DaemonConfig {
         Ok(config)
     }
 
-    /// Builds the tonic TLS config from the daemon config's TLS settings.
-    /// If cert/key paths are provided, uses them directly.
-    /// If cert_gen_params are provided and cert/key paths are not, generates
-    /// self-signed certificates via the certgen crate.
-    pub fn build_tls_config(&self) -> Result<Option<tonic::transport::ServerTlsConfig>> {
+    /// Builds the tonic TLS config from the daemon config's TLS settings,
+    /// plus the certificate PEM (when TLS is enabled) so it can be broadcast
+    /// in the UDP beacon for client discovery. If cert/key paths are provided,
+    /// uses them directly; if cert_gen_params are provided and cert/key paths
+    /// are not, generates self-signed certificates via the certgen crate.
+    pub fn build_tls_config(&self) -> Result<(Option<tonic::transport::ServerTlsConfig>, Option<String>)> {
         match &self.tls_config {
             Some(tls) => {
                 // If cert and key paths are provided, read them directly.
@@ -87,14 +88,32 @@ impl DaemonConfig {
                     let tls_config = tonic::transport::ServerTlsConfig::new()
                         .identity(identity);
 
-                    Ok(Some(tls_config))
+                    Ok((Some(tls_config), Some(cert_pem)))
                 } else if let Some(gen_params) = &tls.cert_gen_params {
                     // Generate self-signed certificates via certgen crate.
+                    // Include the daemon's outbound interface IP as a SAN: it
+                    // is exactly the address remote clients see as the beacon
+                    // source and connect to, so hostname verification against
+                    // it must succeed (rustls checks SANs only).
+                    let mut extra_sans: Vec<String> = Vec::new();
+                    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                        // UDP connect() selects the egress interface without
+                        // sending anything; local_addr() then reveals its IP —
+                        // exactly what remote clients see as the beacon source.
+                        // A unicast destination is used because connecting to a
+                        // broadcast address requires SO_BROADCAST (EPERM).
+                        if sock.connect("8.8.8.8:53").is_ok() {
+                            if let Ok(addr) = sock.local_addr() {
+                                extra_sans.push(addr.ip().to_string());
+                            }
+                        }
+                    }
                     let (cert_pem, key_pem) = certgen::generate_self_signed_cert(
                         &gen_params.subject_name,
                         gen_params.validity_days,
+                        &extra_sans,
                     )
-                        .with_context(|| "Failed to generate self-signed certificate")?;
+                    .with_context(|| "Failed to generate self-signed certificate")?;
 
                     // Persist the generated cert so clients can trust it.
                     if let Some(cert_out_path) = &gen_params.cert_out_path {
@@ -107,13 +126,13 @@ impl DaemonConfig {
                     let tls_config = tonic::transport::ServerTlsConfig::new()
                         .identity(identity);
 
-                    Ok(Some(tls_config))
+                    Ok((Some(tls_config), Some(cert_pem)))
                 } else {
                     // No TLS config provided at all — plaintext.
-                    Ok(None)
+                    Ok((None, None))
                 }
             }
-            None => Ok(None),
+            None => Ok((None, None)),
         }
     }
 }

@@ -36,6 +36,30 @@ service PoolService {
 
   // Lightweight metadata-only read query: status fields, no data delivery.
   rpc ReadFileStatus (ReadFileStatusRequest) returns (ReadFileStatusResponse);
+
+  // --- Atomic upload session protocol -------------------------------------
+  // All three RPCs are gated by the single "PoolService/Upload" permission.
+  //
+  // BeginUpload declares the directory structure and file sizes to be created;
+  // the daemon checks for conflicts against existing pool paths AND against
+  // other active upload sessions, then reserves the needed superblocks purely
+  // in memory (no DB writes). The reservation is held until the session ends.
+  rpc BeginUpload (BeginUploadRequest) returns (BeginUploadResponse);
+
+  // Uploads one file of an active session. Client-streaming: sends that
+  // entry's bytes in order, max 1 MiB per message. When the entry reaches its
+  // declared size it is complete; when the LAST incomplete entry completes,
+  // the daemon commits the whole upload automatically in a single DB
+  // transaction (that call's result carries committed=true). A stream that
+  // ends early or errors marks the session failed and releases the
+  // reservation. A stalled stream holds its reservation indefinitely until
+  // AbortUpload or daemon termination.
+  rpc WriteUploadFile (stream WriteUploadFileChunk) returns (WriteUploadFileResult);
+
+  // Aborts an active upload session: releases its reserved superblocks and
+  // paths so others can allocate them. Idempotent for unknown/expired
+  // sessions. No DB writes (nothing was committed).
+  rpc AbortUpload (AbortUploadRequest) returns (AbortUploadResponse);
 }
 
 // --- Request / Response message types ---
@@ -207,4 +231,70 @@ message ReadFileStatusResponse {
   bool aborted_and_deleted = 3;
   // File size in bytes (from DB record).
   uint64 file_size = 4;
+}
+
+// --- Atomic upload session messages ----------------------------------------
+
+message UploadEntry {
+  // Path components of the file relative to dst_root. Mirrors the local
+  // directory structure the client is uploading.
+  repeated string path_components = 1;
+  // Exact byte count the client will send for this entry (0 allowed).
+  uint64 file_size = 2;
+}
+
+message BeginUploadRequest {
+  // Pool path prefix under which the entries are created (may be empty for
+  // the pool root). Every component must not exist as a file in the pool.
+  repeated string dst_root = 1;
+  // The files to create, with their exact sizes. Regular files only.
+  repeated UploadEntry entries = 2;
+  // Per-file all-or-nothing configuration applied to every file in this upload.
+  int64 all_or_nothing = 3;
+}
+
+message BeginUploadResponse {
+  // Opaque session ID for the Write/Abort calls of this upload.
+  string session_id = 1;
+  // Logical superblock size (bytes) — informational for clients.
+  uint64 logical_superblock_size = 2;
+  // True when every entry was zero-byte and the daemon committed the upload
+  // immediately at Begin time (nothing left to write).
+  bool committed = 3;
+  // Number of files committed (meaningful only when committed=true).
+  uint64 files_committed = 4;
+  // Total stored bytes (meaningful only when committed=true).
+  uint64 stored_bytes = 5;
+}
+
+message WriteUploadFileChunk {
+  // The session this chunk belongs to.
+  string session_id = 1;
+  // Index into BeginUploadRequest.entries identifying the file these bytes
+  // belong to. Bytes must be sent in order within an entry.
+  uint32 entry_index = 2;
+  // Up to 1 MiB of file data, appended in order to that entry's stream.
+  bytes data = 3;
+}
+
+message WriteUploadFileResult {
+  // Cumulative bytes accepted for this entry so far.
+  uint64 received_bytes = 1;
+  // True when the entry reached its declared size (complete).
+  bool complete = 2;
+  // True only on the call that completed the LAST incomplete entry: the
+  // daemon committed the whole upload in a single transaction at that point.
+  bool committed = 3;
+  // Number of files committed (meaningful only when committed=true).
+  uint64 files_committed = 4;
+  // Total stored bytes (meaningful only when committed=true).
+  uint64 stored_bytes = 5;
+}
+
+message AbortUploadRequest {
+  string session_id = 1;
+}
+
+message AbortUploadResponse {
+  // Empty — success is indicated by absence of error.
 }
