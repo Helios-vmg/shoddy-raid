@@ -359,10 +359,16 @@ fn delete_physical_file_with_tx(
     // Delete the file entry from fs
     tx.execute("DELETE FROM fs WHERE id = ?1", (file_id,))?;
 
-    // Check if any other files reference this physical file
+    // Check if any OTHER files still reference this physical file. The column
+    // `fs.file_id` holds the PHYSICAL file id, so count against that — NOT
+    // against the just-deleted row's own `fs.id`. Comparing to the row id was a
+    // latent bug: cleanup then depended on whether some surviving row happened
+    // to have `file_id` equal to this row's numeric id (an ID coincidence), so
+    // with many files physical records and their superblocks were sometimes
+    // orphaned instead of freed.
     let ref_count: i64 = tx.query_row(
         "SELECT COUNT(*) FROM fs WHERE file_id = ?1",
-        (file_id,),
+        (physical_file_id,),
         |row| row.get(0),
     )?;
 

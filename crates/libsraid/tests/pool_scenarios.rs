@@ -412,3 +412,101 @@ fn db_file_exists(raid: &mut LibSRaid, dst: &Path) -> bool {
     // Use the stored_file_hash lookup: if the file is gone, the lookup fails.
     raid.stored_file_hash(dst).is_ok()
 }
+
+/// Counts rows in a table via the pool's database connection (test-only helper).
+fn count_rows(raid: &mut LibSRaid, query: &str) -> i64 {
+    let n: i64 = raid
+        .conn()
+        .query_row(query, [], |row| row.get(0))
+        .expect("failed to run count query");
+    n
+}
+
+/// Regression test for a latent bug in the physical-file cleanup path (shared by
+/// single-file and recursive directory deletion). The reference-count check that
+/// decides whether a `physical_files` row can be freed was comparing against the
+/// deleted fs ROW id instead of the PHYSICAL file id:
+///
+///     DELETE FROM fs WHERE id = <row>;
+///     SELECT COUNT(*) FROM fs WHERE file_id = <row>;   // BUG: should be <physical>
+///
+/// `fs.file_id` stores the physical file id, so this only "worked" when no other
+/// row happened to have a `file_id` equal to the deleted row's numeric id. With
+/// few files that coincidence is rare (deletion always freed correctly); with
+/// many files it happens often, so deleting a directory sometimes left orphaned
+/// physical records and superblocks behind — exactly the "count doesn't always
+/// go down" symptom. This test constructs the collision deterministically: file
+/// `a/x` gets fs row id 3 while its physical id is 1, and a surviving sibling
+/// `c/z` has PHYSICAL id 3 (equal to x's row id). The buggy check
+/// (`WHERE file_id = <x's row id>`) then sees c/z as a "reference" and skips
+/// freeing x's physical record; the fixed check (`WHERE file_id = <physical
+/// id>`) correctly frees it.
+#[test]
+fn delete_directory_frees_physical_records_despite_id_collision() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    // Three small files, each its own physical file (distinct sizes => distinct
+    // hashes). Layout: dir `a` holds file `x`; dirs `b`, `c` hold `y`, `z`.
+    let fa = dir.path().join("fa.bin");
+    let fb = dir.path().join("fb.bin");
+    let fc = dir.path().join("fc.bin");
+    generate_file(&fa, 100, 4_096);
+    generate_file(&fb, 200, 8_192);
+    generate_file(&fc, 300, 12_288);
+
+    let (mut raid, _db_path, _disks) = create_pool(dir.path());
+
+    // fs rows after the adds: root=1, dir a=2, file x=3 (physical 1),
+    // dir b=4, file y=5 (physical 2), dir c=6, file z=7 (physical 3). So file
+    // `x`'s row id is 3 while its physical id is 1 — and the surviving file
+    // `z` has file_id = 3. That is exactly the collision that defeated the
+    // buggy reference-count check.
+    raid.add_file(&fa, Path::new("a/x"), false, 0).expect("failed to add a/x");
+    raid.add_file(&fb, Path::new("b/y"), false, 0).expect("failed to add b/y");
+    raid.add_file(&fc, Path::new("c/z"), false, 0).expect("failed to add c/z");
+
+    assert_eq!(count_rows(&mut raid, "SELECT count(*) FROM physical_files"), 3);
+    let free_before: i64 = raid
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM superblocks WHERE physical_file_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("failed to count free superblocks");
+
+    // Delete directory `a` (recursive). Its file is the only reference to
+    // physical 1, so physical 1 and its superblocks must be freed — while the
+    // surviving files y (physical 2) and z (physical 3) stay intact. The buggy
+    // code would see z's file_id (=3) equal x's row id (=3) and skip freeing.
+    raid.delete_directory(Path::new("a")).expect("failed to delete directory a");
+
+    assert_eq!(
+        count_rows(&mut raid, "SELECT count(*) FROM physical_files"),
+        2,
+        "deleting `a` must free exactly one physical record (its own), leaving y's and z's"
+    );
+    let free_after: i64 = raid
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM superblocks WHERE physical_file_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("failed to count free superblocks");
+    assert!(
+        free_after > free_before,
+        "deleting `a` must release its superblocks back to the pool (free {} -> {})",
+        free_before,
+        free_after
+    );
+
+    // Both surviving files must still be fully intact — in particular c/z, the
+    // collision file whose physical id (3) equals x's row id.
+    for dst in ["b/y", "c/z"] {
+        let res = raid.read_file(Path::new(dst)).unwrap_or_else(|e| {
+            panic!("failed to read {} after deleting a: {}", dst, e)
+        });
+        assert!(res.whole_file_hash_match, "surviving file {} must remain hash-intact", dst);
+    }
+}
