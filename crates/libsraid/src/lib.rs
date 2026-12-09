@@ -231,6 +231,22 @@ impl LibSRaid {
         file_ops::create_directory(&mut self.conn, &path_components)
     }
 
+    /// Deletes a single file from the pool. Physical files free their physical
+    /// record and superblocks when no longer referenced; virtual files remove
+    /// their slice of the shared container (freeing it only when its last member
+    /// is deleted). Returns `Ok(())` if the path does not exist.
+    pub fn delete_file(&mut self, destination: &Path) -> Result<()> {
+        let path_components: Vec<&str> = destination
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+
+        let tx = self.conn.transaction()?;
+        file_ops::delete_file(&tx, &path_components)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Recursively deletes a directory and everything it contains from the pool.
     /// Files are removed (freeing their physical records and superblocks when no
     /// longer referenced) and subdirectories are deleted depth-first, all within
@@ -264,11 +280,27 @@ impl LibSRaid {
             .with_context(|| format!("Failed to look up file {:?}", destination))?
             .ok_or_else(|| anyhow::anyhow!("File {:?} not found in pool", destination))?;
 
-        let hash: String = tx.query_row(
-            "SELECT pf.hash FROM fs f JOIN physical_files pf ON pf.id = f.file_id WHERE f.id = ?1",
+        // A virtual file's hash lives in the virtual_files table (its slice of a
+        // shared container); a physical file's in physical_files.
+        let is_virtual: i64 = tx.query_row(
+            "SELECT COALESCE(is_virtual, 0) FROM fs WHERE id = ?1",
             (fs_id,),
             |row| row.get(0),
         )?;
+
+        let hash: String = if is_virtual != 0 {
+            tx.query_row(
+                "SELECT vf.hash FROM fs f JOIN virtual_files vf ON vf.id = f.file_id WHERE f.id = ?1",
+                (fs_id,),
+                |row| row.get(0),
+            )?
+        } else {
+            tx.query_row(
+                "SELECT pf.hash FROM fs f JOIN physical_files pf ON pf.id = f.file_id WHERE f.id = ?1",
+                (fs_id,),
+                |row| row.get(0),
+            )?
+        };
 
         drop(tx);
         Ok(hash)
@@ -308,7 +340,17 @@ impl LibSRaid {
             .with_context(|| format!("Failed to look up file {:?}", destination))?
             .ok_or_else(|| anyhow::anyhow!("File {:?} not found in pool", destination))?;
 
-        let ids: Vec<u64> = {
+        // Virtual files do not exclusively own superblocks (they share a
+        // container), so they report none. Physical files list their own.
+        let is_virtual: i64 = tx.query_row(
+            "SELECT COALESCE(is_virtual, 0) FROM fs WHERE id = ?1",
+            (fs_id,),
+            |row| row.get(0),
+        )?;
+
+        let ids: Vec<u64> = if is_virtual != 0 {
+            Vec::new()
+        } else {
             let mut stmt = tx.prepare(
                 "SELECT s.id FROM fs f JOIN superblocks s ON s.physical_file_id = f.file_id \
                  WHERE f.id = ?1 ORDER BY s.file_order",
@@ -342,143 +384,86 @@ impl LibSRaid {
             .filter_map(|c| c.as_os_str().to_str())
             .collect();
 
-        // Look up the file in the database and gather its superblocks.
-        let (file_size, stored_hash, superblock_ids, all_or_nothing): (u64, String, Vec<u64>, i64) = {
+        // Look up the file in the database. A physical file owns its whole
+        // superblock stream [0, size); a virtual file is the slice
+        // [offset, offset+size) of its container's stream (which may span
+        // several superblocks).
+        let (file_size, stored_hash, superblock_ids, all_or_nothing, range_start): (u64, String, Vec<u64>, i64, u64) = {
             let tx = self.conn.transaction()?;
 
             let fs_id = db::get_file_id_with_tx(&tx, &path_components)
                 .with_context(|| format!("Failed to look up file {:?}", destination))?
                 .ok_or_else(|| anyhow::anyhow!("File {:?} not found in pool", destination))?;
 
-            let (size, hash, aon): (i64, String, i64) = tx.query_row(
-                "SELECT pf.size, pf.hash, f.all_or_nothing FROM fs f JOIN physical_files pf ON pf.id = f.file_id \
-                 WHERE f.id = ?1",
+            let is_virtual: i64 = tx.query_row(
+                "SELECT COALESCE(is_virtual, 0) FROM fs WHERE id = ?1",
                 (fs_id,),
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| row.get(0),
             )?;
 
-            let ids: Vec<u64> = {
-                let mut stmt = tx.prepare(
-                    "SELECT s.id FROM fs f JOIN superblocks s ON s.physical_file_id = f.file_id \
-                     WHERE f.id = ?1 ORDER BY s.file_order",
+            if is_virtual != 0 {
+                let (container_pf_id, offset, size, hash) = db::get_virtual_placement_with_tx(&tx, fs_id)?;
+                let ids = db::get_physical_file_superblocks_with_tx(&tx, container_pf_id)?;
+                let aon: i64 = tx.query_row(
+                    "SELECT all_or_nothing FROM fs WHERE id = ?1",
+                    (fs_id,),
+                    |row| row.get(0),
                 )?;
-                stmt.query_map((fs_id,), |row| row.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
+                tx.commit()?;
+                (size, hash, ids, aon, offset)
+            } else {
+                let (size, hash, aon): (i64, String, i64) = tx.query_row(
+                    "SELECT pf.size, pf.hash, f.all_or_nothing FROM fs f JOIN physical_files pf ON pf.id = f.file_id \
+                     WHERE f.id = ?1",
+                    (fs_id,),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
 
-            tx.commit()?;
+                let ids: Vec<u64> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT s.id FROM fs f JOIN superblocks s ON s.physical_file_id = f.file_id \
+                         WHERE f.id = ?1 ORDER BY s.file_order",
+                    )?;
+                    stmt.query_map((fs_id,), |row| row.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
 
-            (size as u64, hash, ids, aon)
+                tx.commit()?;
+
+                (size as u64, hash, ids, aon, 0)
+            }
         };
 
         // Open the disks and geometry.
         let geom = db::get_geometry(&self.db_path)?;
         let mut disk_files = db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)?;
 
-        // Read and validate every superblock of the file.
-        let mut out: Vec<u8> = Vec::with_capacity(file_size as usize);
+        // Read the file's logical byte range from its superblock stream, with
+        // per-subblock validation and parity reconstruction.
+        let (out, damaged_regions) = read_logical_range(
+            &mut disk_files,
+            &geom,
+            &superblock_ids,
+            range_start,
+            file_size as usize,
+        )?;
+
+        // Only damage that intersects THIS file's slice [range_start, end) is a
+        // failure of this file. A physical file owns its whole stream (start 0),
+        // so all damage counts; a virtual file scopes damage to its own region —
+        // a neighbor sharing the same container does not affect it.
+        let range_end = range_start + file_size;
+        let relevant_damage: Vec<(usize, u64)> = damaged_regions
+            .iter()
+            .filter(|(_sb_idx, pos)| *pos < range_end && *pos + SUBBLOCK_SIZE > range_start)
+            .cloned()
+            .collect();
+
         let mut unrecoverable_superblocks: Vec<u64> = Vec::new();
-        let mut aborted_and_deleted = false;
-        for (i, &superblock_id) in superblock_ids.iter().enumerate() {
-            let start = (i as u64) * geom.superblock_size();
-            if start >= file_size {
-                break;
+        for (sb_idx, _region) in relevant_damage.iter() {
+            if !unrecoverable_superblocks.contains(&superblock_ids[*sb_idx]) {
+                unrecoverable_superblocks.push(superblock_ids[*sb_idx]);
             }
-            let end = std::cmp::min(start + geom.superblock_size(), file_size);
-            let needed = (end - start) as usize;
-
-            // Read the entire physical block from every disk.
-            let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(geom.num_disks);
-            for disk_file in &mut disk_files {
-                let offset = superblock_id * BLOCK_SIZE;
-                let mut block_data = vec![0u8; BLOCK_SIZE as usize];
-                disk_file
-                    .read(offset, &mut block_data)
-                    .with_context(|| format!("Failed to read superblock {} from a disk", superblock_id))?;
-                blocks.push(block_data);
-            }
-
-            // The logical stream is laid out horizontally: logical subblock `g`
-            // (0..num_data_disks*128) lives on data disk `g / 128` at local index
-            // `g % 128`. Each vertical supersubblock (VSSB) at a given local index
-            // holds one subblock from every data disk plus the parity member, which
-            // is the XOR of all the data members. Iterate in logical order and, for
-            // each slot, either read it directly or reconstruct it from the rest of
-            // its VSSB (design doc, read procedure 1.2).
-            // Assemble this superblock's logical stream into a local buffer.
-            let mut sb_out: Vec<u8> = Vec::with_capacity(needed);
-
-            let num_data_disks = geom.num_disks - 1;
-            for g in 0..(num_data_disks * SUBBLOCKS_PER_BLOCK) {
-                let primary_disk = g / SUBBLOCKS_PER_BLOCK;
-                let local_idx = g % SUBBLOCKS_PER_BLOCK;
-
-                // Check a member's subblock against its stored hash. A stored hash of
-                // all zeros means the disk is blank (never written), e.g. a freshly
-                // created replacement vdisk; such members are not trusted either way.
-                let member_ok = |d: usize| -> bool {
-                    let data_off = local_idx * SUBBLOCK_SIZE as usize;
-                    let hash_off = DATA_SIZE as usize + local_idx * HASH_BYTES;
-                    let stored: [u8; 32] = blocks[d][hash_off..hash_off + HASH_BYTES].try_into().unwrap();
-                    if stored == [0u8; 32] {
-                        return false; // blank member
-                    }
-                    let data: &[u8] = &blocks[d][data_off..data_off + SUBBLOCK_SIZE as usize];
-                    blake3::hash(data).as_bytes() == stored.as_slice()
-                };
-
-                if member_ok(primary_disk) {
-                    // The slot's home disk is intact; no further work needed. (Other
-                    // members of this VSSB, if damaged, are handled in their own slots.)
-                    let off = local_idx * SUBBLOCK_SIZE as usize;
-                    sb_out.extend_from_slice(&blocks[primary_disk][off..off + SUBBLOCK_SIZE as usize]);
-                    continue;
-                }
-
-                // The slot's home disk is corrupted or blank. It can be reconstructed
-                // only if every other data member and the parity member are intact.
-                let mut others_ok = true;
-                for d in 0..geom.num_disks {
-                    if d != primary_disk && !member_ok(d) {
-                        others_ok = false;
-                        break;
-                    }
-                }
-
-                if !others_ok {
-                    // The VSSB is unrecoverable: more than one member is damaged.
-                    // Superblocks are not all-or-nothing, so by default the region
-                    // is zeroed out and the read continues. If the file's
-                    // all_or_nothing config is set, abort early and delete the file.
-                    unrecoverable_superblocks.push(superblock_id);
-                    if all_or_nothing != 0 {
-                        aborted_and_deleted = true;
-                        break;
-                    }
-                    sb_out.extend_from_slice(&[0u8; SUBBLOCK_SIZE as usize]);
-                    continue;
-                }
-
-                // Reconstruct: XOR of all other members (parity included).
-                let mut corrected = vec![0u8; SUBBLOCK_SIZE as usize];
-                for (d, block) in blocks.iter().enumerate() {
-                    if d == primary_disk { continue; }
-                    let off = local_idx * SUBBLOCK_SIZE as usize;
-                    for j in 0..corrected.len() {
-                        corrected[j] ^= block[off + j];
-                    }
-                }
-                sb_out.extend_from_slice(&corrected);
-            }
-
-            // Append only the portion of this superblock that belongs to the file.
-            // If the read was aborted, `sb_out` is incomplete (we broke out of the
-            // inner loop early) and the data will not be delivered anyway, so skip
-            // the append and stop processing further superblocks.
-            if aborted_and_deleted {
-                break;
-            }
-            out.extend_from_slice(&sb_out[..needed]);
         }
 
         // Validate the whole-file hash against the database record. A mismatch is
@@ -487,11 +472,13 @@ impl LibSRaid {
         let computed_hash = hex::encode(blake3::hash(&out).as_bytes());
         let whole_file_hash_match = computed_hash == stored_hash;
 
-        // If the file's all_or_nothing config is set and the read was aborted
-        // early, the recovered data is NOT delivered: the output file must be
-        // gone. We never ever delete data automatically — the pool DB record
-        // stays; data deletion is a user action. The abort status is reported
-        // so a higher level can decide what to do.
+        // If the file's all_or_nothing config is set and any region of THIS file
+        // was unrecoverable, report the abort: the recovered data must NOT be
+        // delivered. We never delete data automatically — the pool DB record
+        // stays; data deletion is a user action. The status is reported so a
+        // higher level can decide what to do.
+        let aborted_and_deleted = all_or_nothing != 0 && !relevant_damage.is_empty();
+
         Ok(ReadResult {
             data: out,
             unrecoverable_superblocks,
@@ -714,6 +701,116 @@ impl LibSRaid {
             disks: disks_info,
         })
     }
+}
+
+/// Reads a logical byte range from a physical file's superblock stream with
+/// per-subblock validation and parity reconstruction (design doc read procedure).
+/// Returns the assembled bytes for `[start, start+len)` and a list of damaged
+/// subblocks as `(superblock_index_in_ids, absolute_byte_offset_of_subblock_start_in_stream)`.
+fn read_logical_range(
+    disk_files: &mut [crate::device::BoxDevice],
+    geom: &PoolGeometry,
+    superblock_ids: &[u64],
+    start: u64,
+    len: usize,
+) -> Result<(Vec<u8>, Vec<(usize, u64)>)> {
+    if len == 0 || superblock_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let logical_sb = geom.superblock_size();
+    let end = start + len as u64;
+
+    // Which superblocks overlap [start, end)?
+    let first_sb_idx = (start / logical_sb) as usize;
+    let last_sb_idx = std::cmp::min(((end - 1) / logical_sb) as usize, superblock_ids.len() - 1);
+
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut damaged: Vec<(usize, u64)> = Vec::new();
+
+    for sb_idx in first_sb_idx..=last_sb_idx {
+        let superblock_id = superblock_ids[sb_idx];
+        let sb_stream_pos = (sb_idx as u64) * logical_sb;
+
+        // Read the entire physical block from every disk.
+        let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(geom.num_disks);
+        for disk_file in disk_files.iter_mut() {
+            let offset = superblock_id * BLOCK_SIZE;
+            let mut block_data = vec![0u8; BLOCK_SIZE as usize];
+            disk_file
+                .read(offset, &mut block_data)
+                .with_context(|| format!("Failed to read superblock {} from a disk", superblock_id))?;
+            blocks.push(block_data);
+        }
+
+        // Reconstruct the logical stream for this superblock (horizontal layout).
+        let num_data_disks = geom.num_disks - 1;
+        let mut sb_stream: Vec<u8> = Vec::with_capacity(logical_sb as usize);
+
+        for g in 0..(num_data_disks * SUBBLOCKS_PER_BLOCK) {
+            let primary_disk = g / SUBBLOCKS_PER_BLOCK;
+            let local_idx = g % SUBBLOCKS_PER_BLOCK;
+
+            // Check a member's subblock against its stored hash. A stored hash of
+            // all zeros means the disk is blank (never written); not trusted.
+            let member_ok = |d: usize| -> bool {
+                let data_off = local_idx * SUBBLOCK_SIZE as usize;
+                let hash_off = DATA_SIZE as usize + local_idx * HASH_BYTES;
+                let stored: [u8; 32] = blocks[d][hash_off..hash_off + HASH_BYTES].try_into().unwrap();
+                if stored == [0u8; 32] {
+                    return false;
+                }
+                let data: &[u8] = &blocks[d][data_off..data_off + SUBBLOCK_SIZE as usize];
+                blake3::hash(data).as_bytes() == stored.as_slice()
+            };
+
+            if member_ok(primary_disk) {
+                let off = local_idx * SUBBLOCK_SIZE as usize;
+                sb_stream.extend_from_slice(&blocks[primary_disk][off..off + SUBBLOCK_SIZE as usize]);
+                continue;
+            }
+
+            // The slot's home disk is corrupted or blank. Reconstruct only if
+            // every other data member and the parity member are intact.
+            let mut others_ok = true;
+            for d in 0..geom.num_disks {
+                if d != primary_disk && !member_ok(d) {
+                    others_ok = false;
+                    break;
+                }
+            }
+
+            if !others_ok {
+                // Unrecoverable: record the damaged subblock's absolute position.
+                let abs_pos = sb_stream_pos + (g as u64) * SUBBLOCK_SIZE;
+                damaged.push((sb_idx, abs_pos));
+                sb_stream.extend_from_slice(&[0u8; SUBBLOCK_SIZE as usize]);
+                continue;
+            }
+
+            // Reconstruct: XOR of all other members (parity included).
+            let mut corrected = vec![0u8; SUBBLOCK_SIZE as usize];
+            for (d, block) in blocks.iter().enumerate() {
+                if d == primary_disk {
+                    continue;
+                }
+                let off = local_idx * SUBBLOCK_SIZE as usize;
+                for j in 0..corrected.len() {
+                    corrected[j] ^= block[off + j];
+                }
+            }
+            sb_stream.extend_from_slice(&corrected);
+        }
+
+        // Extract the portion of this superblock that falls within [start, end).
+        let local_start = std::cmp::max(start, sb_stream_pos).saturating_sub(sb_stream_pos) as usize;
+        let local_end = std::cmp::min(end, sb_stream_pos + logical_sb).saturating_sub(sb_stream_pos) as usize;
+        if local_start < local_end {
+            out.extend_from_slice(&sb_stream[local_start..local_end]);
+        }
+    }
+
+    Ok((out, damaged))
 }
 
 fn register_disks(tx: &rusqlite::Transaction, disk_paths: &[PathBuf]) -> Result<u64> {

@@ -292,6 +292,14 @@ message BeginUploadResponse {
   uint64 files_committed = 4;
   // Total stored bytes (meaningful only when committed=true).
   uint64 stored_bytes = 5;
+  // Recommended send order for WriteUploadFile: indices into the entries as
+  // declared in BeginUploadRequest, smallest virtual files first. Virtual
+  // files are packed tightly into a shared container stream, so they MUST be
+  // sent in this relative order (the daemon enforces it); physical files may
+  // be interleaved freely. Clients that ignore this field and send entries in
+  // declaration order will have their virtual uploads rejected unless the
+  // declaration order already matches.
+  repeated uint32 write_order = 6;
 }
 
 message WriteUploadFileChunk {

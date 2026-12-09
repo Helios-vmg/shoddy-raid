@@ -1099,6 +1099,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -1106,6 +1107,7 @@ dependencies = [
  "tonic-prost-build",
  "tonic-web",
  "tower-http",
+ "vdisk",
 ]
 
 [[package]]

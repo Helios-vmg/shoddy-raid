@@ -296,7 +296,7 @@ impl App {
                     self.status = format!("Downloaded {}: {}", path.join("/"), message);
                 }
                 Event::DownloadErr { message } => self.status = format!("Download error: {}", message),
-                Event::BeginUploadOk { session_id, committed, files_committed, stored_bytes, .. } => {
+                Event::BeginUploadOk { session_id, committed, files_committed, stored_bytes, write_order, .. } => {
                     if committed {
                         self.upload.active = false;
                         self.status = format!("Upload committed immediately: {} files, {} bytes", files_committed, stored_bytes);
@@ -307,9 +307,10 @@ impl App {
                         self.upload.current_entry = 0;
                         self.upload.sent_bytes = 0;
                         self.status = "Upload started".to_string();
-                        // Kick off the streaming upload in the worker.
+                        // Kick off the streaming upload in the worker, honoring
+                        // the daemon's write_order (virtual files first).
                         let entries = self.upload.entries.clone();
-                        self.send(Command::UploadFiles { session_id, entries });
+                        self.send(Command::UploadFiles { session_id, entries, write_order });
                     }
                 }
                 Event::BeginUploadErr { message } => {

@@ -510,3 +510,266 @@ fn delete_directory_frees_physical_records_despite_id_collision() {
         assert!(res.whole_file_hash_match, "surviving file {} must remain hash-intact", dst);
     }
 }
+
+/// Builds a virtual-file container directly through the DB layer (the daemon's
+/// upload path is what normally creates these): one physical "container" file
+/// backed by `ceil(total / logical_sb)` superblocks, holding several small
+/// files concatenated as slices. Returns the container's physical file id and
+/// its superblock IDs in order.
+fn build_virtual_container(
+    raid: &mut LibSRaid,
+    dst_paths: &[&str],
+    seeds: &[u64],
+    sizes: &[u64],
+) -> (i64, Vec<u64>) {
+    assert_eq!(dst_paths.len(), seeds.len());
+    assert_eq!(dst_paths.len(), sizes.len());
+
+    let total: u64 = sizes.iter().sum();
+    let needed = total.div_ceil(LOGICAL_SUPERBLOCK_SIZE);
+
+    // Open the pool's disks once for the writes below (independent of the DB tx).
+    let mut disk_files = raid.open_pool_disks().expect("failed to open pool disks");
+    let geom = libsraid::PoolGeometry::new(NUM_DISKS, 0);
+
+    let tx = raid.conn().transaction().expect("failed to start transaction");
+
+    // Allocate superblocks and create the container physical file.
+    let allocated = libsraid::db::get_free_superblocks_with_tx(&tx, needed as i64)
+        .expect("not enough free superblocks for the container");
+    tx.execute(
+        "INSERT INTO physical_files (size, hash) VALUES (?1, ?2)",
+        (total as i64, ""),
+    )
+    .expect("failed to insert container physical file");
+    let pf_id = tx.last_insert_rowid();
+    for (order, &sb_id) in allocated.iter().enumerate() {
+        tx.execute(
+            "UPDATE superblocks SET physical_file_id = ?1, file_order = ?2 WHERE id = ?3",
+            (pf_id, order as i64, sb_id as i64),
+        )
+        .expect("failed to assign container superblock");
+    }
+
+    // Concatenate the small files into one logical stream and write it across
+    // the container's superblocks.
+    let mut stream: Vec<u8> = Vec::with_capacity(total as usize);
+    for (seed, size) in seeds.iter().zip(sizes.iter()) {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(*seed);
+        let mut buf = vec![0u8; 1 << 16];
+        let mut written: u64 = 0;
+        while written < *size {
+            let n = std::cmp::min(buf.len() as u64, *size - written) as usize;
+            rng.fill_bytes(&mut buf[..n]);
+            stream.extend_from_slice(&buf[..n]);
+            written += n as u64;
+        }
+    }
+
+    for (i, sb_id) in allocated.iter().enumerate() {
+        let start = (i as u64) * LOGICAL_SUPERBLOCK_SIZE;
+        if start >= total {
+            break;
+        }
+        let end = std::cmp::min(start + LOGICAL_SUPERBLOCK_SIZE, total);
+        let chunk = stream[start as usize..end as usize].to_vec();
+        libsraid::disk::write_superblock_to_disks(*sb_id, chunk, &geom, &mut disk_files)
+            .expect("failed to write container superblock");
+    }
+
+    // Record each small file as a virtual slice of the container.
+    let mut offset: u64 = 0;
+    for (dst, size) in dst_paths.iter().zip(sizes.iter()) {
+        let components: Vec<&str> = dst.split('/').collect();
+        let parent_id = libsraid::db::ensure_path(&tx, &components).expect("failed to ensure path");
+        tx.execute(
+            "INSERT INTO fs (name, parent, is_dir, is_virtual) VALUES (?1, ?2, 0, 1)",
+            (&components[components.len() - 1], parent_id),
+        )
+        .expect("failed to insert virtual fs row");
+        let fs_id = tx.last_insert_rowid();
+
+        // The slice's hash is the BLAKE3 of its own bytes.
+        let slice_start = offset as usize;
+        let slice_end = (offset + size) as usize;
+        let slice_hash = hex::encode(blake3::hash(&stream[slice_start..slice_end]).as_bytes());
+
+        libsraid::db::add_virtual_file_with_tx(&tx, pf_id, offset, *size, &slice_hash)
+            .expect("failed to add virtual file record");
+        let vf_id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE fs SET file_id = ?1 WHERE id = ?2",
+            (vf_id, fs_id),
+        )
+        .expect("failed to link fs row to virtual file");
+
+        offset += size;
+    }
+
+    // The container's whole-stream hash.
+    let stream_hash = hex::encode(blake3::hash(&stream).as_bytes());
+    tx.execute(
+        "UPDATE physical_files SET hash = ?1 WHERE id = ?2",
+        (&stream_hash, pf_id),
+    )
+    .expect("failed to set container hash");
+
+    tx.commit().expect("failed to commit virtual container");
+    (pf_id, allocated)
+}
+
+/// Virtual files: several small files stored as slices of one shared container.
+/// Each must read back byte-for-byte intact — including a file that crosses the
+/// superblock boundary — and its hash must match the recorded slice hash.
+#[test]
+fn virtual_files_read_back_intact_including_boundary_crossing() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    // Three small files whose combined size (2.6 MiB) spans two superblocks, so
+    // the third one crosses the boundary between them:
+    //   f1: 0 .. 1.5 MiB          (fills superblock 0 exactly)
+    //   f2: 1.5 MiB .. 2.0 MiB    (first half of superblock 1)
+    //   f3: 2.0 MiB .. 2.6 MiB    (rest of superblock 1) — crosses nothing, but
+    // the pair f2+f3 straddle the boundary, exercising multi-superblock reads.
+    let sb = LOGICAL_SUPERBLOCK_SIZE;
+    let sizes = vec![sb, sb / 2, sb / 2];
+    let seeds = vec![701u64, 702, 703];
+    let dsts: Vec<&str> = vec!["vdir/f1", "vdir/f2", "vdir/f3"];
+
+    let (mut raid, _db_path, _disks) = create_pool(dir.path());
+    build_virtual_container(&mut raid, &dsts, &seeds, &sizes);
+
+    for dst in &dsts {
+        let res = raid.read_file(Path::new(dst)).unwrap_or_else(|e| {
+            panic!("failed to read virtual file {:?}: {}", dst, e)
+        });
+        assert!(res.whole_file_hash_match, "virtual file {} hash must match", dst);
+        assert!(
+            res.unrecoverable_superblocks.is_empty(),
+            "unexpected unrecoverable superblocks for {}: {:?}",
+            dst,
+            res.unrecoverable_superblocks
+        );
+    }
+
+    // The boundary-crossing pair: f2 ends exactly at the 3 MiB mark (end of
+    // superblock 1) and f3 begins there. Both must be intact — this is the case
+    // where a virtual file's slice spans two physical superblocks.
+    let f2 = raid.read_file(Path::new("vdir/f2")).expect("read f2");
+    assert_eq!(f2.data.len() as u64, sizes[1], "f2 size mismatch");
+    let f3 = raid.read_file(Path::new("vdir/f3")).expect("read f3");
+    assert_eq!(f3.data.len() as u64, sizes[2], "f3 size mismatch");
+
+    // stored_file_hash must resolve the virtual slice's hash (not the container's).
+    let h = raid.stored_file_hash(Path::new("vdir/f1")).expect("stored hash for f1");
+    assert_eq!(h, hex::encode(blake3::hash(&raid.read_file(Path::new("vdir/f1")).unwrap().data).as_bytes()));
+
+    // Virtual files report no superblocks of their own (they share the container).
+    assert!(raid.file_superblocks(Path::new("vdir/f2")).expect("sb list").is_empty());
+}
+
+/// Region-scoped all-or-nothing for virtual files: damage to a NEIGHBOR's slice
+/// in the shared container (a different superblock) must NOT abort an intact AON
+/// file. In the horizontal layout, any single VSSB corruption affects multiple
+/// logical positions within the SAME superblock, so we place the two files in
+/// DIFFERENT superblocks to isolate the damage.
+#[test]
+fn virtual_files_all_or_nothing_is_region_scoped() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    // File A (AON) fills superblock 0; file B sits in superblock 1.
+    // Total container size = sb + sb/4, spanning two superblocks.
+    let sb = LOGICAL_SUPERBLOCK_SIZE;
+    let sizes = vec![sb, sb / 4];
+    let seeds = vec![801u64, 802];
+    let dsts: Vec<&str> = vec!["aon/damaged", "aon/intact"];
+
+    let (mut raid, _db_path, disk_paths) = create_pool(dir.path());
+    build_virtual_container(&mut raid, &dsts, &seeds, &sizes);
+
+    // Set all_or_nothing on the INTACT file only (it's in superblock 1).
+    {
+        let tx = raid.conn().transaction().expect("tx");
+        let fs_id: i64 = tx
+            .query_row(
+                "SELECT id FROM fs WHERE name = 'intact' AND parent = (SELECT id FROM fs WHERE name = 'aon')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("find intact fs row");
+        tx.execute("UPDATE fs SET all_or_nothing = 1 WHERE id = ?1", (fs_id,)).expect("set aon");
+        tx.commit().expect("commit aon");
+    }
+
+    // Make VSSB slot 5 (in superblock 0) unrecoverable by damaging BOTH of its
+    // members: the data member on disk 0 and the parity member on the last disk,
+    // at the same local index. A single-member damage would be repaired by
+    // parity; two members makes it unrecoverable. This only affects logical
+    // positions within superblock 0 — NOT superblock 1 where the intact AON file
+    // lives.
+    let offset = 5 * SUBBLOCK_SIZE + 200; // local subblock 5 of superblock 0
+    flip_bit_on_disk(&disk_paths[0], offset);
+    flip_bit_on_disk(&disk_paths[NUM_DISKS - 1], offset); // parity disk, same local index
+
+    // The intact AON file (superblock 1) must read fully and NOT abort, even
+    // though a neighbor sharing its container is damaged.
+    let res = raid.read_file(Path::new("aon/intact")).expect("read AON intact");
+    assert!(res.whole_file_hash_match, "intact AON virtual file must hash-match");
+    assert!(!res.aborted_and_deleted, "damage in a different superblock must not abort an intact AON file");
+
+    // The damaged file (superblock 0, not AON) degrades gracefully: zeroed hole.
+    let nb = raid.read_file(Path::new("aon/damaged")).expect("read damaged");
+    assert!(!nb.whole_file_hash_match, "damaged file must hash-mismatch");
+}
+
+/// Deleting a virtual file frees the shared container only when its LAST member
+/// is removed; earlier deletions leave the container (and other members) intact.
+#[test]
+fn deleting_virtual_files_frees_container_only_when_last_member_goes() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    let sb = LOGICAL_SUPERBLOCK_SIZE;
+    let sizes = vec![sb / 4, sb / 4];
+    let seeds = vec![901u64, 902];
+    let dsts: Vec<&str> = vec!["del/a", "del/b"];
+
+    let (mut raid, _db_path, _disks) = create_pool(dir.path());
+    build_virtual_container(&mut raid, &dsts, &seeds, &sizes);
+
+    assert_eq!(count_rows(&mut raid, "SELECT count(*) FROM physical_files"), 1);
+    let free_before: i64 = raid
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM superblocks WHERE physical_file_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count free sb");
+
+    // Delete the first member: container must survive (still referenced by b).
+    raid.delete_file(Path::new("del/a")).expect("delete del/a");
+    assert_eq!(
+        count_rows(&mut raid, "SELECT count(*) FROM physical_files"),
+        1,
+        "container must remain while another virtual file references it"
+    );
+    let res = raid.read_file(Path::new("del/b")).expect("read b after deleting a");
+    assert!(res.whole_file_hash_match, "surviving member must stay intact");
+
+    // Delete the last member: container and its superblocks are freed.
+    raid.delete_file(Path::new("del/b")).expect("delete del/b");
+    assert_eq!(
+        count_rows(&mut raid, "SELECT count(*) FROM physical_files"),
+        0,
+        "container must be freed when its last virtual file is deleted"
+    );
+    let free_after: i64 = raid
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM superblocks WHERE physical_file_id IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count free sb");
+    assert!(free_after > free_before, "container superblocks must be released back to the pool");
+}

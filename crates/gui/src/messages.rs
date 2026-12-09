@@ -38,10 +38,15 @@ pub enum Command {
         all_or_nothing: i64,
     },
     /// Uploads the given local files to the given session (reads them and
-    /// streams chunks via WriteUploadFile).
+    /// streams chunks via WriteUploadFile). `write_order` is the daemon's
+    /// recommended send order (indices into `entries`, smallest virtual file
+    /// first); virtual files MUST be sent in this relative order because they
+    /// pack into a shared container stream. Physical entries (not listed) may
+    /// be interleaved freely.
     UploadFiles {
         session_id: String,
         entries: Vec<UploadEntry>,
+        write_order: Vec<u32>,
     },
     AbortUpload { session_id: String },
     /// Creates an empty directory at `path` in the pool filesystem (the
@@ -83,6 +88,10 @@ pub enum Event {
         committed: bool,
         files_committed: u64,
         stored_bytes: u64,
+        /// Recommended send order (indices into the entries, smallest virtual
+        /// file first). Virtual files must be sent in this order; physical
+        /// entries are not listed and may be interleaved freely.
+        write_order: Vec<u32>,
     },
     BeginUploadErr { message: String },
     WriteFileOk {

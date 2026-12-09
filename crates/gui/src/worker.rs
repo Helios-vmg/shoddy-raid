@@ -222,6 +222,7 @@ pub fn spawn_worker(
                                     committed: b.committed,
                                     files_committed: b.files_committed,
                                     stored_bytes: b.stored_bytes,
+                                    write_order: b.write_order,
                                 }).ok();
                             }
                             Err(e) => {
@@ -229,19 +230,32 @@ pub fn spawn_worker(
                             }
                         }
                     }
-                    Command::UploadFiles { session_id, entries } => {
+                    Command::UploadFiles { session_id, entries, write_order } => {
                         let Some(c) = client.as_ref() else { continue };
                         let tok = token.clone().unwrap_or_default();
-                        for (idx, entry) in entries.iter().enumerate() {
+                        // Send order: virtual entries first (in the daemon's
+                        // write_order — smallest virtual file first), then any
+                        // physical entries not listed, in declaration order.
+                        // Virtual files pack into a shared container stream, so
+                        // the daemon enforces this relative order.
+                        let mut order: Vec<usize> = write_order.iter().map(|&i| i as usize).collect();
+                        for i in 0..entries.len() {
+                            if !order.contains(&i) {
+                                order.push(i);
+                            }
+                        }
+                        for (send_pos, &idx) in order.iter().enumerate() {
+                            let entry = &entries[idx];
                             // Stream the file to the daemon in ONE WriteUploadFile RPC, reading
                             // ≤1 MiB chunks from disk on demand. The server only considers an entry
                             // complete when a single stream delivers its full declared size, so one
                             // call per entry is required (not one call per chunk). Memory stays ~3 MiB
                             // regardless of file size — files larger than RAM can be uploaded.
                             // Live progress: the reader thread reports cumulative bytes per chunk;
-                            // offset by the sizes of earlier entries so the UI bar tracks the whole
-                            // batch (a single large file updates continuously, not just at the end).
-                            let entry_offset: u64 = entries[..idx].iter().map(|e| e.file_size).sum();
+                            // offset by the sizes of earlier entries (in SEND order) so the UI bar
+                            // tracks the whole batch (a single large file updates continuously, not
+                            // just at the end).
+                            let entry_offset: u64 = order[..send_pos].iter().map(|&j| entries[j].file_size).sum();
                             let resp = stream_upload_file(&mut c.pool(), &entry.source_path, session_id.clone(), idx as u32, &tok, Some(evt_tx.clone()), entry_offset).await;
                             match resp {
                                 Ok(w) => {

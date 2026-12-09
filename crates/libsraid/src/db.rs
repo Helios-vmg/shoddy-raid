@@ -322,6 +322,79 @@ pub fn create_directory_with_tx(tx: &Transaction, dst_path: &[&str]) -> Result<b
     }
 }
 
+/// Adds a virtual file record — a slice of an existing container physical
+/// file — and returns its `virtual_files` row ID. That ID is the value to
+/// store in `fs.file_id` for the corresponding fs entry (with `is_virtual=1`).
+pub fn add_virtual_file_with_tx(
+    tx: &Transaction,
+    container_pf_id: i64,
+    offset: u64,
+    size: u64,
+    hash: &str,
+) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO virtual_files (physical_file_id, offset, size, hash) VALUES (?1, ?2, ?3, ?4)",
+        (container_pf_id, offset as i64, size as i64, hash),
+    )?;
+
+    Ok(tx.last_insert_rowid())
+}
+
+/// Returns the placement of a virtual file (an fs entry with `is_virtual=1`):
+/// its container physical-file ID, byte offset and size within the container's
+/// logical stream, and the whole-file BLAKE3 hash.
+pub fn get_virtual_placement_with_tx(
+    tx: &Transaction,
+    fs_id: i64,
+) -> Result<(i64, u64, u64, String)> {
+    let (container_pf_id, offset, size, hash): (i64, i64, i64, String) = tx.query_row(
+        "SELECT vf.physical_file_id, vf.offset, vf.size, vf.hash \
+         FROM fs f JOIN virtual_files vf ON vf.id = f.file_id WHERE f.id = ?1",
+        (fs_id,),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+
+    Ok((container_pf_id, offset as u64, size as u64, hash))
+}
+
+/// Returns the size (bytes) of an fs entry's data, whether it is a physical
+/// file or a virtual slice.
+pub fn get_file_size_with_tx(tx: &Transaction, fs_id: i64) -> Result<u64> {
+    let is_virtual: i64 = tx.query_row(
+        "SELECT COALESCE(is_virtual, 0) FROM fs WHERE id = ?1",
+        (fs_id,),
+        |row| row.get(0),
+    )?;
+
+    if is_virtual != 0 {
+        let size: i64 = tx.query_row(
+            "SELECT size FROM virtual_files WHERE id = (SELECT file_id FROM fs WHERE id = ?1)",
+            (fs_id,),
+            |row| row.get(0),
+        )?;
+        Ok(size as u64)
+    } else {
+        let size: i64 = tx.query_row(
+            "SELECT pf.size FROM fs f JOIN physical_files pf ON pf.id = f.file_id WHERE f.id = ?1",
+            (fs_id,),
+            |row| row.get(0),
+        )?;
+        Ok(size as u64)
+    }
+}
+
+/// Returns the superblock IDs assigned to a physical file, in file order.
+pub fn get_physical_file_superblocks_with_tx(tx: &Transaction, pf_id: i64) -> Result<Vec<u64>> {
+    let mut stmt = tx.prepare(
+        "SELECT id FROM superblocks WHERE physical_file_id = ?1 ORDER BY file_order",
+    )?;
+    let ids = stmt
+        .query_map((pf_id,), |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(ids.into_iter().map(|id| id as u64).collect())
+}
+
 pub fn commit_file_with_tx(
     tx: &Transaction,
     dst_path: &[&str],
@@ -389,28 +462,67 @@ fn delete_physical_file_with_tx(
     Ok(())
 }
 
-/// Deletes a file from the pool.
-/// If no other files reference the same physical file, it will also delete
-/// the physical file record and reset the superblocks.
-/// Returns an error if the file is marked as virtual.
+/// Deletes a VIRTUAL file from the pool: removes its fs entry and its
+/// `virtual_files` row. The container physical file is shared with other
+/// virtual files, so it (and its superblocks) is freed only when this was the
+/// LAST virtual file referencing it. No data on disk is ever deleted — freeing
+/// a container merely marks its superblocks as available for reuse.
+pub fn delete_virtual_file_with_tx(tx: &Transaction, fs_id: i64) -> Result<()> {
+    let (vf_id, container_pf_id): (i64, i64) = tx.query_row(
+        "SELECT vf.id, vf.physical_file_id \
+         FROM fs f JOIN virtual_files vf ON vf.id = f.file_id WHERE f.id = ?1",
+        (fs_id,),
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+
+    // Remove the fs entry and its virtual_files record.
+    tx.execute("DELETE FROM fs WHERE id = ?1", (fs_id,))?;
+    tx.execute("DELETE FROM virtual_files WHERE id = ?1", (vf_id,))?;
+
+    // Free the container only if no other virtual files still reference it.
+    let ref_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM virtual_files WHERE physical_file_id = ?1",
+        (container_pf_id,),
+        |row| row.get(0),
+    )?;
+
+    if ref_count == 0 {
+        tx.execute(
+            "DELETE FROM physical_files WHERE id = ?1",
+            (container_pf_id,),
+        )?;
+        tx.execute(
+            "UPDATE superblocks SET physical_file_id = NULL, file_order = NULL WHERE physical_file_id = ?1",
+            (container_pf_id,),
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Deletes a file from the pool. Physical files free their physical record and
+/// superblocks when no other fs entry references them; virtual files remove
+/// their slice and free the shared container only when it becomes empty (see
+/// [`delete_virtual_file_with_tx`]).
 pub fn delete_file_with_tx(tx: &Transaction, file_id: i64) -> Result<()> {
-    let (is_virtual, physical_file_id): (i64, i64) = tx.query_row(
+    let (is_virtual, physical_file_id): (i64, Option<i64>) = tx.query_row(
         "SELECT is_virtual, file_id FROM fs WHERE id = ?1",
         (file_id,),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
 
     if is_virtual != 0 {
-        Err(anyhow::anyhow!("Cannot delete virtual file"))
+        delete_virtual_file_with_tx(tx, file_id)
     } else {
+        let physical_file_id = physical_file_id
+            .ok_or_else(|| anyhow::anyhow!("File {} has no physical file record", file_id))?;
         delete_physical_file_with_tx(tx, file_id, physical_file_id)
     }
 }
 
-/// Deletes a file from the pool by path.
-/// If no other files reference the same physical file, it will also delete
-/// the physical file record and reset the superblocks.
-/// Returns an error if the file is marked as virtual.
+/// Deletes a file from the pool by path. Physical files free their physical
+/// record and superblocks when no longer referenced; virtual files remove
+/// their slice (freeing the shared container only when it becomes empty).
 #[allow(dead_code)]
 pub fn delete_file(tx: &Transaction, path_components: &[&str]) -> Result<()> {
     let file_id = get_file_id_with_tx(tx, path_components).with_context(|| {

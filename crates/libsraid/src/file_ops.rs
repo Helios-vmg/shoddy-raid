@@ -88,10 +88,9 @@ fn add_file_with_tx(
     Ok(())
 }
 
-/// Deletes a file from the pool.
-/// If no other files reference the same physical file, it will also delete
-/// the physical file record and reset the superblocks.
-/// Returns an error if the file is marked as virtual.
+/// Deletes a file from the pool. Physical files free their physical record and
+/// superblocks when no longer referenced; virtual files remove their slice of
+/// the shared container (freeing it only when its last member is deleted).
 pub fn delete_file(tx: &Transaction, path_components: &[&str]) -> Result<()> {
     let file_id = db::get_file_id_with_tx(tx, path_components).with_context(|| {
         format!(

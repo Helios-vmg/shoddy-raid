@@ -14,11 +14,20 @@ use tokio_stream::wrappers::ReceiverStream;
 /// Metadata for a single file of an upload session: its destination path
 /// (relative to the pool root, i.e. dst_root ++ entry.path_components), its
 /// declared size, and the superblocks reserved for it (in file order).
+///
+/// Virtual entries (`is_virtual == true`) do NOT own their superblocks — they
+/// are slices of a shared container stream: `virtual_offset` is this file's
+/// byte offset within that concatenated stream, and its data is written into
+/// the session's shared buffer (see `UploadSession::container_buffer`). The
+/// entry's own `superblock_ids` stay empty for virtuals; the container's
+/// superblocks live in `UploadSession::container_superblock_ids`.
 #[derive(Clone)]
 struct UploadEntryMeta {
     path_components: Vec<String>,
     file_size: u64,
     superblock_ids: Vec<u64>,
+    is_virtual: bool,
+    virtual_offset: u64,
 }
 
 /// The in-memory state of one active upload session. All pre-allocation
@@ -39,6 +48,17 @@ struct UploadSession {
     /// The directory/file paths this session will create (prefixes absent from
     /// the DB at Begin time). Existing directories are shared and not reserved.
     reserved_paths: HashSet<Vec<String>>,
+    /// The order in which virtual entries must be written (indices into
+    /// `entries`, smallest virtual first). Virtual files pack into a shared
+    /// container stream, so their writes MUST arrive in this relative order —
+    /// the daemon enforces it (Option A). Physical entries are not listed here
+    /// and may be interleaved freely.
+    write_order: Vec<usize>,
+    /// Cursor into `write_order`: the index of the next virtual entry that may
+    /// begin its write stream. A virtual entry is only allowed to start when
+    /// it is `write_order[next_virtual_write]`; after it completes, the cursor
+    /// advances. This guarantees the container stream is appended in order.
+    next_virtual_write: usize,
     all_or_nothing: i64,
     logical_superblock_size: u64,
     /// Pool geometry, read once at BeginUpload so per-superblock writes never
@@ -51,11 +71,38 @@ struct UploadSession {
     /// mutex serializes actual writes. Dropped when the session is released
     /// and no stream holds a clone anymore.
     disks: std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
+    /// Shared container state for this session's virtual entries (all-or-
+    /// nothing: either every field is set or none are). The virtual files of
+    /// one upload are packed tightly into ONE physical file — a continuous
+    /// stream spanning `container_superblock_ids` superblocks. Virtual entry
+    /// streams append their bytes to this shared buffer; whenever it holds a
+    /// full logical superblock, that superblock is flushed to disk and the
+    /// next container superblock ID (tracked by `next_sb`) is consumed. The
+    /// BLAKE3 hasher accumulates the whole concatenated stream — its finalized
+    /// digest becomes the container's stored hash at commit time. In-order
+    /// writes are enforced per entry (a virtual entry may only start once all
+    /// earlier virtual entries in write_order have completed), so appends to
+    /// this buffer always arrive in stream order.
+    container_stream: std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
+    container_hasher: std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
+    container_superblock_ids: Vec<u64>,
+}
+
+/// The unflushed tail of a session's shared virtual-file container stream,
+/// plus the index of the next container superblock to flush. Guarded by the
+/// session's `container_stream` mutex; virtual entry streams are serialized
+/// (in write_order) so appends always extend the tail in order.
+struct VirtualContainerStream {
+    /// Bytes appended so far but not yet flushed to a full superblock.
+    buf: Vec<u8>,
+    /// Index into the container's superblock IDs of the next flush target.
+    next_sb: usize,
 }
 
 impl UploadSession {
     fn reserved_sb_ids(&self) -> impl Iterator<Item = u64> {
         self.entries.iter().flat_map(|e| e.superblock_ids.iter().copied())
+            .chain(self.container_superblock_ids.iter().copied())
     }
 }
 
@@ -426,7 +473,7 @@ impl PoolService for DaemonState {
         let entries: Vec<pb::ListDirectoryEntry> = {
             let mut out = Vec::new();
             let mut stmt = tx.prepare(
-                "SELECT name, is_dir, file_id, all_or_nothing FROM fs WHERE parent = ?1",
+                "SELECT name, is_dir, file_id, all_or_nothing, COALESCE(is_virtual, 0) FROM fs WHERE parent = ?1",
             )
             .map_err(|e| Status::internal(format!("Failed to prepare list query: {}", e)))?;
 
@@ -436,40 +483,55 @@ impl PoolService for DaemonState {
                     row.get::<_, i64>(1)?,
                     row.get::<_, Option<i64>>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(|e| Status::internal(format!("Failed to query directory entries: {}", e)))?;
 
             for entry in iter {
-                let (name, is_dir, file_id, all_or_nothing) = entry
+                let (name, is_dir, file_id, all_or_nothing, is_virtual) = entry
                     .map_err(|e| Status::internal(format!("Failed to read entry: {}", e)))?;
 
                 // File metadata (size, hash, superblocks) only exists for files.
+                // A virtual file's size/hash live in the virtual_files table and
+                // it shares its container's superblocks with other virtuals — an
+                // implementation detail not exposed here (empty list).
                 let mut file_size = 0u64;
                 let mut stored_hash = String::new();
                 let mut superblock_ids: Vec<u64> = Vec::new();
                 if let Some(fid) = file_id {
-                    let (size, hash): (i64, String) = tx.query_row(
-                        "SELECT pf.size, pf.hash FROM physical_files pf WHERE pf.id = ?1",
-                        (fid,),
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .map_err(|e| Status::internal(format!("Failed to look up file metadata: {}", e)))?;
-                    file_size = size as u64;
-                    stored_hash = hash;
+                    if is_virtual != 0 {
+                        let (size, hash): (i64, String) = tx.query_row(
+                            "SELECT size, hash FROM virtual_files WHERE id = ?1",
+                            (fid,),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .map_err(|e| Status::internal(format!("Failed to look up file metadata: {}", e)))?;
+                        file_size = size as u64;
+                        stored_hash = hash;
+                    } else {
+                        let (size, hash): (i64, String) = tx.query_row(
+                            "SELECT pf.size, pf.hash FROM physical_files pf WHERE pf.id = ?1",
+                            (fid,),
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .map_err(|e| Status::internal(format!("Failed to look up file metadata: {}", e)))?;
+                        file_size = size as u64;
+                        stored_hash = hash;
 
-                    let mut sb_stmt = tx.prepare(
-                        "SELECT s.id FROM superblocks s WHERE s.physical_file_id = ?1 ORDER BY s.file_order",
-                    )
-                    .map_err(|e| Status::internal(format!("Failed to prepare superblock query: {}", e)))?;
-                    superblock_ids = sb_stmt
-                        .query_map((fid,), |row| row.get::<_, i64>(0))
-                        .map_err(|e| Status::internal(format!("Failed to query file superblocks: {}", e)))?
-                        .collect::<Result<Vec<_>, rusqlite::Error>>()
-                        .map_err(|e| Status::internal(format!("Failed to collect file superblocks: {}", e)))?
-                        .into_iter()
-                        .map(|id| id as u64)
-                        .collect();
+                        let mut sb_stmt = tx.prepare(
+                            "SELECT s.id FROM superblocks s WHERE s.physical_file_id = ?1 ORDER BY s.file_order",
+                        )
+                        .map_err(|e| Status::internal(format!("Failed to prepare superblock query: {}", e)))?;
+                        superblock_ids = sb_stmt
+                            .query_map((fid,), |row| row.get::<_, i64>(0))
+                            .map_err(|e| Status::internal(format!("Failed to query file superblocks: {}", e)))?
+                            .collect::<Result<Vec<_>, rusqlite::Error>>()
+                            .map_err(|e| Status::internal(format!("Failed to collect file superblocks: {}", e)))?
+                            .into_iter()
+                            .map(|id| id as u64)
+                            .collect();
+                    }
                 }
 
                 out.push(pb::ListDirectoryEntry {
@@ -715,7 +777,7 @@ impl PoolService for DaemonState {
             .file_superblocks(&dst_path)
             .map_err(|e| Status::internal(format!("Failed to look up superblock IDs: {}", e)))?;
 
-        // File size from DB record.
+        // File size from DB record (physical or virtual).
         let file_size = {
             let tx = raid
                 .conn()
@@ -724,14 +786,10 @@ impl PoolService for DaemonState {
             let fs_id = libsraid::db::get_file_id_with_tx(&tx, &path_components)
                 .map_err(|e| Status::internal(format!("Failed to find file: {}", e)))?
                 .ok_or_else(|| Status::not_found("File not found in pool"))?;
-            let size: i64 = tx.query_row(
-                "SELECT pf.size FROM fs f JOIN physical_files pf ON pf.id = f.file_id WHERE f.id = ?1",
-                (fs_id,),
-                |row| row.get(0),
-            )
-            .map_err(|e| Status::internal(format!("Failed to query file size: {}", e)))?;
+            let size = libsraid::db::get_file_size_with_tx(&tx, fs_id)
+                .map_err(|e| Status::internal(format!("Failed to query file size: {}", e)))?;
             drop(tx);
-            size as u64
+            size
         };
 
         Ok(Response::new(pb::FileMetadataResponse {
@@ -760,14 +818,10 @@ impl PoolService for DaemonState {
             let fs_id = libsraid::db::get_file_id_with_tx(&tx, &path_components)
                 .map_err(|e| Status::internal(format!("Failed to find file: {}", e)))?
                 .ok_or_else(|| Status::not_found("File not found in pool"))?;
-            let size: i64 = tx.query_row(
-                "SELECT pf.size FROM fs f JOIN physical_files pf ON pf.id = f.file_id WHERE f.id = ?1",
-                (fs_id,),
-                |row| row.get(0),
-            )
-            .map_err(|e| Status::internal(format!("Failed to query file size: {}", e)))?;
+            let size = libsraid::db::get_file_size_with_tx(&tx, fs_id)
+                .map_err(|e| Status::internal(format!("Failed to query file size: {}", e)))?;
             drop(tx);
-            size as u64
+            size
         };
 
         // Perform the read to get status fields (whole_file_hash_match,
@@ -832,23 +886,54 @@ impl PoolService for DaemonState {
         let tx = raid.conn().transaction().map_err(|e| Status::internal(e.to_string()))?;
         let mut reserved_paths: HashSet<Vec<String>> = HashSet::new();
         let mut entries: Vec<UploadEntryMeta> = Vec::with_capacity(req_entries.len());
-        let mut total_superblocks: u64 = 0;
 
-        for entry in &req_entries {
+        // Partition the declared entries: a file is stored VIRTUAL when it is
+        // non-empty and smaller than one logical superblock — such files share
+        // a single container physical file (packed tightly) instead of each
+        // owning whole superblocks. Zero-byte files and larger files stay
+        // physical.
+        let mut virtual_indices: Vec<usize> = Vec::new();
+        for (i, entry) in req_entries.iter().enumerate() {
             validate_upload_entry(&tx, &uploads, &first.dst_root, entry, &mut reserved_paths)?;
 
             let full_path: Vec<String> = first.dst_root.iter().cloned().chain(entry.path_components.iter().cloned()).collect();
-            let needed = entry.file_size.div_ceil(logical_superblock_size);
-            total_superblocks += needed;
+            let is_virtual = (0 < entry.file_size) && (entry.file_size < logical_superblock_size);
+            if is_virtual {
+                virtual_indices.push(i);
+            }
             entries.push(UploadEntryMeta {
                 path_components: full_path,
                 file_size: entry.file_size,
                 superblock_ids: Vec::new(),
+                is_virtual,
+                virtual_offset: 0,
             });
         }
 
-        // Reserve superblocks: pick free IDs from the DB, excluding those
-        // already reserved by other active sessions.
+        // Virtual files are packed smallest-first so the shared container
+        // stream stays dense. This order is returned to the client as
+        // write_order and enforced at WriteUploadFile time (a virtual entry
+        // may only be written once all earlier virtual entries have been).
+        // Offsets within the container follow tight concatenation: no gaps,
+        // offset_i = sum of the sizes before it.
+        virtual_indices.sort_by_key(|&i| req_entries[i].file_size);
+        let mut cursor: u64 = 0;
+        for &i in &virtual_indices {
+            entries[i].virtual_offset = cursor;
+            cursor += req_entries[i].file_size;
+        }
+        let virtual_total = cursor;
+
+        // Reserve superblocks: one per logical superblock of each physical
+        // file, plus ceil(virtual_total / logical_sb) for the shared container.
+        let total_superblocks: u64 = entries.iter()
+            .filter(|e| !e.is_virtual)
+            .map(|e| e.file_size.div_ceil(logical_superblock_size))
+            .sum::<u64>()
+            + if virtual_total > 0 { virtual_total.div_ceil(logical_superblock_size) } else { 0 };
+
+        // Pick free IDs from the DB, excluding those already reserved by other
+        // active sessions.
         let free_ids = libsraid::db::get_free_superblocks_with_tx(&tx, total_superblocks as i64)
             .map_err(|e| Status::resource_exhausted(format!("Not enough free superblocks: {}", e)))?;
         let available = free_ids.iter().filter(|id| !uploads.reserved_sb_ids.contains(id)).count();
@@ -858,12 +943,24 @@ impl PoolService for DaemonState {
             ));
         }
 
-        // Assign reserved superblocks to entries in order.
+        // Assign the reserved superblocks: physical entries in declaration
+        // order, then the container's share. Virtual entries keep empty
+        // superblock_ids — they address their slice via virtual_offset within
+        // the shared container stream.
         let mut sb_iter = free_ids.iter().filter(|id| !uploads.reserved_sb_ids.contains(id));
         for entry in &mut entries {
+            if entry.is_virtual {
+                continue;
+            }
             let needed = entry.file_size.div_ceil(logical_superblock_size);
             for _ in 0..needed {
                 entry.superblock_ids.push(*sb_iter.next().unwrap());
+            }
+        }
+        let mut container_superblock_ids: Vec<u64> = Vec::new();
+        if virtual_total > 0 {
+            for _ in 0..virtual_total.div_ceil(logical_superblock_size) {
+                container_superblock_ids.push(*sb_iter.next().unwrap());
             }
         }
 
@@ -872,7 +969,8 @@ impl PoolService for DaemonState {
         if entries.iter().all(|e| e.file_size == 0) {
             drop(tx);
             let empty_hashes: HashMap<usize, String> = HashMap::new();
-            let stats = commit_upload(&mut raid, &entries, &empty_hashes, first.all_or_nothing)
+            // All entries are zero-byte (physical), so no container is needed.
+            let stats = commit_upload(&mut raid, &entries, &empty_hashes, first.all_or_nothing, "", &[])
                 .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
             return Ok(Response::new(pb::BeginUploadResponse {
                 session_id,
@@ -880,6 +978,7 @@ impl PoolService for DaemonState {
                 committed: true,
                 files_committed: stats.files,
                 stored_bytes: stats.stored_bytes,
+                write_order: Vec::new(),
             }));
         }
 
@@ -893,6 +992,7 @@ impl PoolService for DaemonState {
         let disks = raid.open_pool_disks()
             .map_err(|e| Status::internal(format!("Failed to open pool disks: {}", e)))?;
 
+        let write_order: Vec<usize> = virtual_indices.clone();
         let session = UploadSession {
             session_id,
             entries,
@@ -900,10 +1000,18 @@ impl PoolService for DaemonState {
             active_streams: HashSet::new(),
             finalized_hashes: HashMap::new(),
             reserved_paths,
+            write_order,
+            next_virtual_write: 0,
             all_or_nothing: first.all_or_nothing,
             logical_superblock_size,
             geom,
             disks: std::sync::Arc::new(tokio::sync::Mutex::new(disks)),
+            container_stream: std::sync::Arc::new(tokio::sync::Mutex::new(VirtualContainerStream {
+                buf: Vec::new(),
+                next_sb: 0,
+            })),
+            container_hasher: std::sync::Arc::new(tokio::sync::Mutex::new(blake3::Hasher::new())),
+            container_superblock_ids,
         };
         let session_id = session.session_id.clone();
         uploads.register(session);
@@ -914,6 +1022,7 @@ impl PoolService for DaemonState {
             committed: false,
             files_committed: 0,
             stored_bytes: 0,
+            write_order: virtual_indices.iter().map(|&i| i as u32).collect(),
         }))
     }
 
@@ -936,8 +1045,10 @@ impl PoolService for DaemonState {
 
         // Fetch the entry metadata (file_size, superblock_ids), the session's
         // pre-opened disks + geometry, and register this stream as active for
-        // the entry (at most one active stream per entry).
-        let (file_size, superblock_ids, logical_superblock_size, geom, disks) = {
+        // the entry (at most one active stream per entry). For virtual entries
+        // also grab the shared container state (buffer/hash/superblocks) that
+        // all of this session's virtual files write into.
+        let (file_size, superblock_ids, logical_superblock_size, geom, disks, is_virtual, container_stream, container_hasher, container_sb_ids) = {
             let mut uploads = self.uploads.write().await;
             let session = uploads.sessions.get(&session_id);
             if session.is_none() {
@@ -954,6 +1065,20 @@ impl PoolService for DaemonState {
                 return Err(Status::failed_precondition("Entry is already complete"));
             }
             let meta = session.entries[entry_index].clone();
+            // In-order enforcement for virtual entries (Option A): a virtual
+            // file may only begin its write stream when it is the next one in
+            // write_order. This guarantees the shared container stream is
+            // appended in the exact order its offsets were precomputed.
+            if meta.is_virtual {
+                let expected = session.write_order.get(session.next_virtual_write).copied();
+                if expected != Some(entry_index) {
+                    return Err(Status::failed_precondition(format!(
+                        "Virtual entries must be written in order: expected entry {}, got {}",
+                        expected.map(|e| e.to_string()).unwrap_or_else(|| "none".to_string()),
+                        entry_index
+                    )));
+                }
+            }
             let logical_superblock_size = session.logical_superblock_size;
             // Clone the session's pre-opened disk handles and geometry (both
             // cheap: Arc clone + Copy) so this stream never re-opens a disk or
@@ -961,9 +1086,21 @@ impl PoolService for DaemonState {
             // writes across concurrent entry streams of the same session.
             let geom = session.geom.clone();
             let disks = session.disks.clone();
+            let container_stream = session.container_stream.clone();
+            let container_hasher = session.container_hasher.clone();
+            let container_sb_ids = session.container_superblock_ids.clone();
             uploads.sessions.get_mut(&session_id).unwrap().active_streams.insert(entry_index);
-            (meta.file_size, meta.superblock_ids, logical_superblock_size, geom, disks)
+            (meta.file_size, meta.superblock_ids, logical_superblock_size, geom, disks, meta.is_virtual, container_stream, container_hasher, container_sb_ids)
         };
+
+        // Virtual entries write into the shared container stream (in-order,
+        // enforced by completion order), not their own superblocks. Dispatch to
+        // the dedicated handler; physical entries fall through below.
+        if is_virtual {
+            return self.write_virtual_entry(
+                stream, first, session_id, entry_index, file_size, logical_superblock_size, geom, disks, container_stream, container_hasher, container_sb_ids,
+            ).await;
+        }
 
         // Process the stream: feed chunks to a local BLAKE3 hasher and write
         // full logical superblocks to disk as they fill. The disks were opened
@@ -1083,11 +1220,28 @@ impl PoolService for DaemonState {
 
         if all_complete {
             let mut raid = self.raid.lock().await;
-            let finalized_hashes = {
+            // A mixed session may reach this point with its virtual entries
+            // already complete (this physical entry finished last), so the
+            // container must be flushed + hashed here too when one exists.
+            let (finalized_hashes, has_virtual, container_hash, container_sb_ids) = {
                 let uploads = self.uploads.read().await;
-                uploads.sessions.get(&session_id).unwrap().finalized_hashes.clone()
+                let s = uploads.sessions.get(&session_id).unwrap();
+                let fh = s.finalized_hashes.clone();
+                let hv = s.entries.iter().any(|e| e.is_virtual);
+                // Flush the container's tail to disk and finalize its hash —
+                // safe to await: all entry streams of this session have
+                // completed, so nothing else holds these locks.
+                let ch = if hv {
+                    finalize_container(
+                        &s.container_stream, &s.container_hasher, &s.container_superblock_ids,
+                        &s.geom, &s.disks,
+                    ).await.map_err(|e| Status::internal(format!("Failed to finalize container: {}", e)))?
+                } else {
+                    String::new()
+                };
+                (fh, hv, ch, s.container_superblock_ids.clone())
             };
-            let stats = commit_upload(&mut raid, &entries, &finalized_hashes, all_or_nothing)
+            let stats = commit_upload(&mut raid, &entries, &finalized_hashes, all_or_nothing, &container_hash, if has_virtual { &container_sb_ids } else { &[] })
                 .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
             let mut uploads = self.uploads.write().await;
             uploads.release(&session_id);
@@ -1121,31 +1275,280 @@ impl PoolService for DaemonState {
     }
 }
 
-/// Commits an upload session: in a single DB transaction, creates a physical
-/// file record per entry (with its finalized BLAKE3 hash), assigns the
-/// pre-reserved superblocks, creates the directory structure, and inserts the
-/// fs entries. Atomic — either all entries are visible or none.
+impl DaemonState {
+    /// Handles one WriteUploadFile stream for a VIRTUAL entry. The entry's
+    /// bytes are appended to the session's shared container stream (in write_
+    /// order — enforced by completion order) and flushed into the container's
+    /// superblocks as they fill; the entry's own BLAKE3 hash is finalized at
+    /// the end of its slice. Commit happens when every entry completes, same
+    /// as for physical entries.
+    async fn write_virtual_entry(
+        &self,
+        mut stream: tonic::Streaming<pb::WriteUploadFileChunk>,
+        first: pb::WriteUploadFileChunk,
+        session_id: String,
+        entry_index: usize,
+        file_size: u64,
+        logical_superblock_size: u64,
+        geom: PoolGeometry,
+        disks: std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
+        container_stream: std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
+        container_hasher: std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
+        container_sb_ids: Vec<u64>,
+    ) -> Result<Response<pb::WriteUploadFileResult>, Status> {
+        let mut hasher = blake3::Hasher::new();
+        let mut received: u64 = 0;
+
+        // Append one chunk to the shared container stream, feed it to this
+        // entry's own hasher, and flush full logical superblocks from the
+        // shared buffer into the container's next superblock.
+        async fn append_chunk(
+            chunk: pb::WriteUploadFileChunk,
+            entry_index: usize,
+            file_size: u64,
+            logical_superblock_size: u64,
+            geom: &PoolGeometry,
+            disks: &std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
+            container_stream: &std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
+            container_hasher: &std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
+            container_sb_ids: &[u64],
+            hasher: &mut blake3::Hasher,
+            received: &mut u64,
+        ) -> Result<()> {
+            if chunk.entry_index as usize != entry_index {
+                return Err(anyhow::anyhow!("Chunk entry_index does not match stream entry"));
+            }
+            if *received + chunk.data.len() as u64 > file_size {
+                return Err(anyhow::anyhow!("Received more bytes than declared size"));
+            }
+            *received += chunk.data.len() as u64;
+            hasher.update(&chunk.data);
+
+            // Append to the shared stream and flush full superblocks. The
+            // container mutex serializes appends across this session's virtual
+            // entry streams (which run in write_order anyway).
+            let mut cs = container_stream.lock().await;
+            cs.buf.extend_from_slice(&chunk.data);
+            while cs.buf.len() >= logical_superblock_size as usize {
+                if cs.next_sb >= container_sb_ids.len() {
+                    return Err(anyhow::anyhow!("Container stream exhausted its reserved superblocks"));
+                }
+                let sb_id = container_sb_ids[cs.next_sb];
+                let buf = cs.buf[..logical_superblock_size as usize].to_vec();
+                cs.buf.drain(..logical_superblock_size as usize);
+                cs.next_sb += 1;
+                // The shared hasher accumulates the whole concatenated stream —
+                // its digest becomes the container's stored hash at commit.
+                let mut ch = container_hasher.lock().await;
+                ch.update(&buf);
+                drop(ch);
+                let mut disk_files = disks.lock().await;
+                if let Err(e) = libsraid::disk::write_superblock_to_disks(sb_id, buf, geom, &mut *disk_files) {
+                    return Err(anyhow::anyhow!("Failed to write container superblock: {}", e));
+                }
+            }
+            Ok(())
+        }
+
+        if let Err(e) = append_chunk(first, entry_index, file_size, logical_superblock_size, &geom, &disks, &container_stream, &container_hasher, &container_sb_ids, &mut hasher, &mut received).await {
+            // Any failure here must release the reservation so it isn't leaked.
+            let mut uploads = self.uploads.write().await;
+            uploads.release(&session_id);
+            return Err(Status::invalid_argument(e.to_string()));
+        }
+
+        loop {
+            let msg = stream.message().await;
+            match msg {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = append_chunk(chunk, entry_index, file_size, logical_superblock_size, &geom, &disks, &container_stream, &container_hasher, &container_sb_ids, &mut hasher, &mut received).await {
+                        let mut uploads = self.uploads.write().await;
+                        uploads.release(&session_id);
+                        return Err(Status::invalid_argument(e.to_string()));
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    // Disconnect/cancel/transport failure: release the reservation.
+                    let mut uploads = self.uploads.write().await;
+                    uploads.release(&session_id);
+                    return Err(Status::cancelled(format!("Stream error: {}", e)));
+                }
+            }
+        }
+
+        if received != file_size {
+            let mut uploads = self.uploads.write().await;
+            uploads.release(&session_id);
+            return Err(Status::failed_precondition(format!(
+                "Upload stream ended early: received {} of {} bytes for entry {}",
+                received, file_size, entry_index
+            )));
+        }
+
+        // Finalize the entry's own hash and mark it complete. If it is the last
+        // incomplete entry, commit the whole upload (the container's stored
+        // hash is finalized from the shared hasher at commit time).
+        let final_hash = hex::encode(hasher.finalize().as_bytes());
+        let (all_complete, all_or_nothing, entries) = {
+            let mut uploads = self.uploads.write().await;
+            let s = uploads.sessions.get_mut(&session_id).unwrap();
+            s.finalized_hashes.insert(entry_index, final_hash);
+            s.complete_entries.insert(entry_index);
+            s.active_streams.remove(&entry_index);
+            // This virtual entry completed in order, so advance the cursor to
+            // allow the next virtual entry to begin.
+            s.next_virtual_write += 1;
+            let all_complete = s.complete_entries.len() == s.entries.len();
+            (all_complete, s.all_or_nothing, s.entries.clone())
+        };
+
+        if all_complete {
+            let mut raid = self.raid.lock().await;
+            // Flush the container's tail to disk and finalize its hash (the
+            // whole concatenated stream, in write order) before committing.
+            let (finalized_hashes, has_virtual, container_hash, container_sb_ids) = {
+                let uploads = self.uploads.read().await;
+                let s = uploads.sessions.get(&session_id).unwrap();
+                let fh = s.finalized_hashes.clone();
+                let hv = s.entries.iter().any(|e| e.is_virtual);
+                // Safe to await: all entry streams of this session have
+                // completed, so nothing else holds these locks.
+                let ch = if hv {
+                    finalize_container(
+                        &s.container_stream, &s.container_hasher, &s.container_superblock_ids,
+                        &s.geom, &s.disks,
+                    ).await.map_err(|e| Status::internal(format!("Failed to finalize container: {}", e)))?
+                } else {
+                    String::new()
+                };
+                (fh, hv, ch, s.container_superblock_ids.clone())
+            };
+            let stats = commit_upload(&mut raid, &entries, &finalized_hashes, all_or_nothing, &container_hash, if has_virtual { &container_sb_ids } else { &[] })
+                .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
+            let mut uploads = self.uploads.write().await;
+            uploads.release(&session_id);
+            return Ok(Response::new(pb::WriteUploadFileResult {
+                received_bytes: received,
+                complete: true,
+                committed: true,
+                files_committed: stats.files,
+                stored_bytes: stats.stored_bytes,
+            }));
+        }
+
+        Ok(Response::new(pb::WriteUploadFileResult {
+            received_bytes: received,
+            complete: true,
+            committed: false,
+            files_committed: 0,
+            stored_bytes: 0,
+        }))
+    }
+}
+
+/// Flushes any unflushed tail of the session's shared container stream to disk
+/// (padded to a full logical superblock by write_superblock_to_disks), then
+/// feeds it into the container hasher. Called at commit time, after every
+/// virtual entry has completed, so the container's last partial superblock is
+/// persisted and its stored hash covers the whole stream. Returns the finalized
+/// container hash (hex-encoded).
+async fn finalize_container(
+    container_stream: &std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
+    container_hasher: &std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
+    container_sb_ids: &[u64],
+    geom: &PoolGeometry,
+    disks: &std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
+) -> Result<String> {
+    let (tail, next_sb) = {
+        let cs = container_stream.lock().await;
+        (cs.buf.clone(), cs.next_sb)
+    };
+    if !tail.is_empty() {
+        if next_sb >= container_sb_ids.len() {
+            return Err(anyhow::anyhow!("Container stream exhausted its reserved superblocks"));
+        }
+        let sb_id = container_sb_ids[next_sb];
+        // Hash the tail first (write_superblock_to_disks takes ownership).
+        container_hasher.lock().await.update(&tail);
+        let mut disk_files = disks.lock().await;
+        libsraid::disk::write_superblock_to_disks(sb_id, tail, geom, &mut *disk_files)
+            .map_err(|e| anyhow::anyhow!("Failed to write container tail superblock: {}", e))?;
+    }
+    Ok(hex::encode(container_hasher.lock().await.finalize().as_bytes()))
+}
+
+/// Commits an upload session: in a single DB transaction, creates the file
+/// records (physical per entry, or one shared container + virtual slices for
+/// the small files), assigns the pre-reserved superblocks, creates the
+/// directory structure, and inserts the fs entries. Atomic — either all
+/// entries are visible or none. `container_hash` is the finalized BLAKE3 of
+/// the whole concatenated virtual stream (empty string when there are no
+/// virtual entries).
 fn commit_upload(
     raid: &mut LibSRaid,
     entries: &[UploadEntryMeta],
     finalized_hashes: &HashMap<usize, String>,
     all_or_nothing: i64,
+    container_hash: &str,
+    container_sb_ids: &[u64],
 ) -> Result<CommitStats> {
     let tx = raid.conn().transaction()?;
     let mut stored_bytes: u64 = 0;
+
+    // Create the shared container physical file for this session's virtual
+    // entries (if any), and assign its reserved superblocks. The container is
+    // one continuous stream spanning ceil(virtual_total / logical_sb)
+    // superblocks; each virtual entry addresses a slice of it via offset/size.
+    let has_virtual = entries.iter().any(|e| e.is_virtual);
+    let mut container_pf_id: Option<i64> = None;
+    if has_virtual {
+        tx.execute(
+            "INSERT INTO physical_files (size, hash) VALUES (?1, ?2)",
+            (entries.iter().filter(|e| e.is_virtual).map(|e| e.file_size as i64).sum::<i64>(), container_hash),
+        )?;
+        let pf_id = tx.last_insert_rowid();
+        // Assign the container's reserved superblocks (in file order).
+        for (order, &sb_id) in container_sb_ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE superblocks SET physical_file_id = ?1, file_order = ?2 WHERE id = ?3",
+                (pf_id, order as i64, sb_id as i64),
+            )?;
+        }
+        container_pf_id = Some(pf_id);
+    }
 
     for (idx, entry) in entries.iter().enumerate() {
         let path_strs: Vec<&str> = entry.path_components.iter().map(|s| s.as_str()).collect();
         let hash = finalized_hashes.get(&idx).map(|h| h.as_str()).unwrap_or("");
 
-        // Insert physical file record.
+        if entry.is_virtual {
+            // Virtual file: record its slice of the shared container and point
+            // the fs entry at the virtual_files row (not a physical file).
+            let pf_id = container_pf_id.unwrap();
+            tx.execute(
+                "INSERT INTO virtual_files (physical_file_id, offset, size, hash) VALUES (?1, ?2, ?3, ?4)",
+                (pf_id, entry.virtual_offset as i64, entry.file_size as i64, hash),
+            )?;
+            let vf_id = tx.last_insert_rowid();
+
+            let parent_id = libsraid::db::ensure_path(&tx, &path_strs)?;
+            tx.execute(
+                "INSERT INTO fs (name, parent, is_dir, is_virtual, file_id, all_or_nothing) VALUES (?1, ?2, 0, 1, ?3, ?4)",
+                (&path_strs[path_strs.len() - 1], parent_id, vf_id, all_or_nothing),
+            )?;
+
+            stored_bytes += entry.file_size;
+            continue;
+        }
+
+        // Physical file: its own physical_files row + reserved superblocks.
         tx.execute(
             "INSERT INTO physical_files (size, hash) VALUES (?1, ?2)",
             (entry.file_size as i64, hash),
         )?;
         let physical_file_id = tx.last_insert_rowid();
 
-        // Assign the pre-reserved superblocks.
         for (order, &sb_id) in entry.superblock_ids.iter().enumerate() {
             tx.execute(
                 "UPDATE superblocks SET physical_file_id = ?1, file_order = ?2 WHERE id = ?3",
@@ -1153,7 +1556,6 @@ fn commit_upload(
             )?;
         }
 
-        // Create intermediate directories and add the file entry.
         let parent_id = libsraid::db::ensure_path(&tx, &path_strs)?;
         tx.execute(
             "INSERT INTO fs (name, parent, is_dir, is_virtual, file_id, all_or_nothing) VALUES (?1, ?2, 0, 0, ?3, ?4)",
