@@ -430,8 +430,11 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
     // stay fixed while a long listing overflows the window. Clone the list
     // first: send() needs &mut app, which conflicts with an iterator holding
     // a borrow of entries. A TableBuilder gives properly aligned columns
-    // (impossible with per-row horizontals); borders are draggable to resize.
-    let entries = app.entries.clone();
+    // (impossible with per-row horizontals).
+    let mut entries = app.entries.clone();
+    // Directories first, then case-insensitive name order. sort_by_key is a
+    // decorated sort: each key (!is_dir, lowercased name) is computed once.
+    entries.sort_by_key(|e| (!e.is_dir, e.name.to_lowercase()));
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
