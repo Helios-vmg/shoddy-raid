@@ -495,22 +495,50 @@ impl PoolService for DaemonState {
         Ok(Response::new(pb::AddFileResponse { replaced }))
     }
 
-    async fn add_directory(
+    async fn create_directory(
         &self,
-        request: Request<pb::AddDirectoryRequest>,
-    ) -> Result<Response<pb::AddDirectoryResponse>, Status> {
-        self.require_permission(request.metadata(), "PoolService/AddDirectory").await?;
+        request: Request<pb::CreateDirectoryRequest>,
+    ) -> Result<Response<pb::CreateDirectoryResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/CreateDirectory").await?;
         let req = request.into_inner();
-        let source_path = std::path::PathBuf::from(&req.source_path);
+        if req.path_components.is_empty() {
+            return Err(Status::invalid_argument(
+                "path_components must not be empty",
+            ));
+        }
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
         let dst_path = path_from_components(&path_components);
 
         let mut raid = self.raid.lock().await;
-        raid
-            .add_directory(&source_path, &dst_path, req.force, req.all_or_nothing)
-            .map_err(|e| Status::internal(format!("Failed to add directory to pool: {}", e)))?;
-
-        Ok(Response::new(pb::AddDirectoryResponse {}))
+        match raid.create_directory(&dst_path) {
+            Ok(created) => Ok(Response::new(pb::CreateDirectoryResponse { created })),
+            Err(e) => {
+                // Distinguish the client error "a file with the same name
+                // already exists" (reported as AlreadyExists, matching the
+                // BeginUpload conflict convention) from genuine failures. The
+                // conflicting component may be any prefix of the requested
+                // path; if one is a file, that is exactly why creation failed.
+                let mut is_file_conflict = false;
+                {
+                    let tx = raid.conn().transaction()
+                        .map_err(|e| Status::internal(format!("Failed to start DB transaction: {}", e)))?;
+                    for i in 1..=path_components.len() {
+                        if libsraid::db::file_exists_with_tx(&tx, &path_components[..i]).unwrap_or(false) {
+                            is_file_conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if is_file_conflict {
+                    Err(Status::already_exists(format!(
+                        "Path '{}' already exists in the pool as a file",
+                        dst_path.display()
+                    )))
+                } else {
+                    Err(Status::internal(format!("Failed to create directory in pool: {}", e)))
+                }
+            }
+        }
     }
 
     async fn delete_file(

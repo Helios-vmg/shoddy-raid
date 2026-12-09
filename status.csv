@@ -22,7 +22,7 @@ CLI CreateVdisk command,✅,shoddy-raid main.rs CreateVdisk subcommand
 CLI ReadFile command,✅,shoddy-raid main.rs ReadFile subcommand with graceful degradation and per-file all_or_nothing abort
 CLI DeleteFile command,❌,design doc lists delete a file operation but CLI has no DeleteFile subcommand
 CLI selective scrub,❌,design doc lists integrity check on some selection of files but scrub is whole-pool only
-daemon mode,✅,crates/daemon gRPC server on configurable TCP endpoint with TLS; PoolService (Info ReadFile AddFile AddDirectory DeleteFile Scrub FileMetadata ReadFileStatus) + AuthService (users groups named per-RPC string permissions enforced per session at login time); SelectiveScrub returns not-implemented; certs via certgen crate set by JSON config
+daemon mode,✅,crates/daemon gRPC server on configurable TCP endpoint with TLS
 FUSE interface,❌,implement a FUSE interface so the pool can be read by standard file methods
 web,✅,implement a web interface that connects to the daemon
 GUI,✅,implement a cross-platform GUI to interact with the pool

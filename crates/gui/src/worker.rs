@@ -249,6 +249,21 @@ pub fn spawn_worker(
                             }
                         }
                     }
+                    Command::CreateDirectory { path } => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().create_directory(with_session(pb::CreateDirectoryRequest {
+                            path_components: path.clone(),
+                        }, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                evt_tx.send(Event::CreateDirectoryOk { path, created: r.into_inner().created }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::CreateDirectoryErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
                     Command::DeleteFile { path } => {
                         let Some(c) = client.as_ref() else { continue };
                         let tok = token.clone().unwrap_or_default();

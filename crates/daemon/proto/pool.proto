@@ -18,8 +18,11 @@ service PoolService {
   // Add a file to the pool.
   rpc AddFile (AddFileRequest) returns (AddFileResponse);
 
-  // Add a directory to the pool.
-  rpc AddDirectory (AddDirectoryRequest) returns (AddDirectoryResponse);
+  // Create an empty directory in the pool filesystem. No data is written to
+  // disk — only a directory entry (and any missing intermediate directories)
+  // is created in the database. Idempotent for existing directories; errors
+  // if the path exists as a file.
+  rpc CreateDirectory (CreateDirectoryRequest) returns (CreateDirectoryResponse);
 
   // Delete a file from the pool.
   rpc DeleteFile (DeleteFileRequest) returns (DeleteFileResponse);
@@ -161,19 +164,16 @@ message AddFileResponse {
   bool replaced = 1;
 }
 
-message AddDirectoryRequest {
-  // Path to the local directory to add.
-  string source_path = 1;
-  // Name to store the directory as in the pool filesystem (path components).
-  repeated string path_components = 2;
-  // Overwrite existing files.
-  bool force = 3;
-  // Per-file all-or-nothing configuration declared at add time.
-  int64 all_or_nothing = 4;
+message CreateDirectoryRequest {
+  // Path components where the directory should be created in the pool
+  // filesystem (e.g. ["docs", "notes"] creates dir docs/notes).
+  repeated string path_components = 1;
 }
 
-message AddDirectoryResponse {
-  // Empty — success is indicated by absence of error.
+message CreateDirectoryResponse {
+  // True if the directory was created, false if it already existed as a
+  // directory.
+  bool created = 1;
 }
 
 message DeleteFileRequest {

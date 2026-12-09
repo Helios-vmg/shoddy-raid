@@ -46,6 +46,11 @@ pub struct App {
     // Browser
     pub current_path: Vec<String>,
     pub entries: Vec<pb::ListDirectoryEntry>,
+    /// "New folder" prompt state (browser view): when `show_new_folder` is
+    /// set, the browser shows an inline name field; on Create it sends
+    /// Command::CreateDirectory for current_path ++ [new_folder_name].
+    pub show_new_folder: bool,
+    pub new_folder_name: String,
     // Upload
     pub upload: UploadState,
     /// Dropped files/directories awaiting confirmation (browser view only).
@@ -158,6 +163,8 @@ impl App {
             focus_username_once: true,
             current_path: Vec::new(),
             entries: Vec::new(),
+            show_new_folder: false,
+            new_folder_name: String::new(),
             upload: UploadState::idle(),
             pending_drop: None,
             scrub_result: None,
@@ -325,6 +332,20 @@ impl App {
                     self.status = "Upload aborted".to_string();
                 }
                 Event::AbortUploadErr { message } => self.status = format!("Abort error: {}", message),
+                Event::CreateDirectoryOk { path, created } => {
+                    self.show_new_folder = false;
+                    self.new_folder_name.clear();
+                    if created {
+                        self.status = format!("Created directory {}", path.join("/"));
+                    } else {
+                        self.status = format!("Directory {} already exists", path.join("/"));
+                    }
+                    self.send(Command::ListDir { path: self.current_path.clone() });
+                }
+                Event::CreateDirectoryErr { message } => {
+                    // Keep the prompt open so the user can fix the name.
+                    self.status = format!("New folder error: {}", message);
+                }
                 Event::DeleteFileOk { path } => {
                     self.status = format!("Deleted {}", path.join("/"));
                     self.send(Command::ListDir { path: self.current_path.clone() });

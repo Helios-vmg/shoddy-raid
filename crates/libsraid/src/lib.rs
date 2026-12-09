@@ -211,6 +211,26 @@ impl LibSRaid {
         Ok(())
     }
 
+    /// Creates an empty directory in the pool. No data is written to disk —
+    /// this only creates a directory entry (and any missing intermediate
+    /// directories) in the database. Returns true if the directory was created,
+    /// false if it already existed as a directory. Errors if the path exists
+    /// as a file.
+    pub fn create_directory(&mut self, destination: &Path) -> Result<bool> {
+        let path_components: Vec<&str> = destination
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+
+        if path_components.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Cannot create an empty directory name"
+            ));
+        }
+
+        file_ops::create_directory(&mut self.conn, &path_components)
+    }
+
     /// Returns the whole-file BLAKE3 hash recorded in the database for a file
     /// (i.e., its pre-store hash).
     pub fn stored_file_hash(&mut self, destination: &Path) -> Result<String> {

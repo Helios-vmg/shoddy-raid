@@ -265,6 +265,40 @@ pub fn ensure_path(tx: &rusqlite::Transaction, path: &[&str]) -> Result<i64> {
     Ok(current_id)
 }
 
+/// Creates an empty directory at the given path in the pool's filesystem tree,
+/// creating any missing intermediate directories along the way. Returns true if
+/// the directory was created and false if it already existed as a directory.
+/// Errors if the final component exists as a file.
+pub fn create_directory_with_tx(tx: &Transaction, dst_path: &[&str]) -> Result<bool> {
+    let name = dst_path[dst_path.len() - 1];
+
+    // Ensure all intermediate directories exist. `ensure_path` treats the last
+    // component of its argument as the entry to be inserted by the caller, so
+    // pass the full path: it creates every directory above `name` and returns
+    // the ID of the parent directory.
+    let parent_id = ensure_path(tx, dst_path)?;
+
+    match tx.query_row(
+        "SELECT id, is_dir FROM fs WHERE parent = ?1 AND name = ?2",
+        (parent_id, name),
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    ) {
+        Ok((_, 1)) => Ok(false), // already exists as a directory
+        Ok((_, _)) => Err(anyhow::anyhow!(
+            "Cannot create directory '{}': a file with the same name already exists",
+            utils::join_path(dst_path).display()
+        )),
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            tx.execute(
+                "INSERT INTO fs (name, parent, is_dir, is_virtual) VALUES (?1, ?2, 1, 0)",
+                (name, parent_id),
+            )?;
+            Ok(true)
+        }
+        Err(err) => Err(anyhow::anyhow!("Database query error: {}", err)),
+    }
+}
+
 pub fn commit_file_with_tx(
     tx: &Transaction,
     dst_path: &[&str],

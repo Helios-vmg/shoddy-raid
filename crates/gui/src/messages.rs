@@ -44,6 +44,9 @@ pub enum Command {
         entries: Vec<UploadEntry>,
     },
     AbortUpload { session_id: String },
+    /// Creates an empty directory at `path` in the pool filesystem (the
+    /// daemon creates any missing intermediate directories too).
+    CreateDirectory { path: Vec<String> },
     DeleteFile { path: Vec<String> },
     Scrub { dry_run: bool },
     ListUsers,
@@ -95,6 +98,8 @@ pub enum Event {
     UploadProgress { bytes_sent: u64 },
     AbortUploadOk,
     AbortUploadErr { message: String },
+    CreateDirectoryOk { path: Vec<String>, created: bool },
+    CreateDirectoryErr { message: String },
     DeleteFileOk { path: Vec<String> },
     DeleteFileErr { message: String },
     ScrubOk { result: pb::ScrubResult },

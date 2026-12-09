@@ -33,7 +33,7 @@ proto.shoddyraid = require('./pool_pb.js');
 proto.shoddyraid.PoolServiceClient =
     function(hostname, credentials, options) {
   if (!options) options = {};
-  options.format = 'text';
+  options.format = 'binary';
 
   /**
    * @private @const {!grpc.web.GrpcWebClientBase} The client
@@ -59,7 +59,7 @@ proto.shoddyraid.PoolServiceClient =
 proto.shoddyraid.PoolServicePromiseClient =
     function(hostname, credentials, options) {
   if (!options) options = {};
-  options.format = 'text';
+  options.format = 'binary';
 
   /**
    * @private @const {!grpc.web.GrpcWebClientBase} The client
@@ -316,61 +316,61 @@ proto.shoddyraid.PoolServicePromiseClient.prototype.addFile =
 /**
  * @const
  * @type {!grpc.web.MethodDescriptor<
- *   !proto.shoddyraid.AddDirectoryRequest,
- *   !proto.shoddyraid.AddDirectoryResponse>}
+ *   !proto.shoddyraid.CreateDirectoryRequest,
+ *   !proto.shoddyraid.CreateDirectoryResponse>}
  */
-const methodDescriptor_PoolService_AddDirectory = new grpc.web.MethodDescriptor(
-  '/shoddyraid.PoolService/AddDirectory',
+const methodDescriptor_PoolService_CreateDirectory = new grpc.web.MethodDescriptor(
+  '/shoddyraid.PoolService/CreateDirectory',
   grpc.web.MethodType.UNARY,
-  proto.shoddyraid.AddDirectoryRequest,
-  proto.shoddyraid.AddDirectoryResponse,
+  proto.shoddyraid.CreateDirectoryRequest,
+  proto.shoddyraid.CreateDirectoryResponse,
   /**
-   * @param {!proto.shoddyraid.AddDirectoryRequest} request
+   * @param {!proto.shoddyraid.CreateDirectoryRequest} request
    * @return {!Uint8Array}
    */
   function(request) {
     return request.serializeBinary();
   },
-  proto.shoddyraid.AddDirectoryResponse.deserializeBinary
+  proto.shoddyraid.CreateDirectoryResponse.deserializeBinary
 );
 
 
 /**
- * @param {!proto.shoddyraid.AddDirectoryRequest} request The
+ * @param {!proto.shoddyraid.CreateDirectoryRequest} request The
  *     request proto
  * @param {?Object<string, string>} metadata User defined
  *     call metadata
- * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.AddDirectoryResponse)}
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.CreateDirectoryResponse)}
  *     callback The callback function(error, response)
- * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.AddDirectoryResponse>|undefined}
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.CreateDirectoryResponse>|undefined}
  *     The XHR Node Readable Stream
  */
-proto.shoddyraid.PoolServiceClient.prototype.addDirectory =
+proto.shoddyraid.PoolServiceClient.prototype.createDirectory =
     function(request, metadata, callback) {
   return this.client_.rpcCall(this.hostname_ +
-      '/shoddyraid.PoolService/AddDirectory',
+      '/shoddyraid.PoolService/CreateDirectory',
       request,
       metadata || {},
-      methodDescriptor_PoolService_AddDirectory,
+      methodDescriptor_PoolService_CreateDirectory,
       callback);
 };
 
 
 /**
- * @param {!proto.shoddyraid.AddDirectoryRequest} request The
+ * @param {!proto.shoddyraid.CreateDirectoryRequest} request The
  *     request proto
  * @param {?Object<string, string>=} metadata User defined
  *     call metadata
- * @return {!Promise<!proto.shoddyraid.AddDirectoryResponse>}
+ * @return {!Promise<!proto.shoddyraid.CreateDirectoryResponse>}
  *     Promise that resolves to the response
  */
-proto.shoddyraid.PoolServicePromiseClient.prototype.addDirectory =
+proto.shoddyraid.PoolServicePromiseClient.prototype.createDirectory =
     function(request, metadata) {
   return this.client_.unaryCall(this.hostname_ +
-      '/shoddyraid.PoolService/AddDirectory',
+      '/shoddyraid.PoolService/CreateDirectory',
       request,
       metadata || {},
-      methodDescriptor_PoolService_AddDirectory);
+      methodDescriptor_PoolService_CreateDirectory);
 };
 
 
@@ -676,6 +676,128 @@ proto.shoddyraid.PoolServicePromiseClient.prototype.readFileStatus =
       request,
       metadata || {},
       methodDescriptor_PoolService_ReadFileStatus);
+};
+
+
+/**
+ * @const
+ * @type {!grpc.web.MethodDescriptor<
+ *   !proto.shoddyraid.BeginUploadRequest,
+ *   !proto.shoddyraid.BeginUploadResponse>}
+ */
+const methodDescriptor_PoolService_BeginUpload = new grpc.web.MethodDescriptor(
+  '/shoddyraid.PoolService/BeginUpload',
+  grpc.web.MethodType.UNARY,
+  proto.shoddyraid.BeginUploadRequest,
+  proto.shoddyraid.BeginUploadResponse,
+  /**
+   * @param {!proto.shoddyraid.BeginUploadRequest} request
+   * @return {!Uint8Array}
+   */
+  function(request) {
+    return request.serializeBinary();
+  },
+  proto.shoddyraid.BeginUploadResponse.deserializeBinary
+);
+
+
+/**
+ * @param {!proto.shoddyraid.BeginUploadRequest} request The
+ *     request proto
+ * @param {?Object<string, string>} metadata User defined
+ *     call metadata
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.BeginUploadResponse)}
+ *     callback The callback function(error, response)
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.BeginUploadResponse>|undefined}
+ *     The XHR Node Readable Stream
+ */
+proto.shoddyraid.PoolServiceClient.prototype.beginUpload =
+    function(request, metadata, callback) {
+  return this.client_.rpcCall(this.hostname_ +
+      '/shoddyraid.PoolService/BeginUpload',
+      request,
+      metadata || {},
+      methodDescriptor_PoolService_BeginUpload,
+      callback);
+};
+
+
+/**
+ * @param {!proto.shoddyraid.BeginUploadRequest} request The
+ *     request proto
+ * @param {?Object<string, string>=} metadata User defined
+ *     call metadata
+ * @return {!Promise<!proto.shoddyraid.BeginUploadResponse>}
+ *     Promise that resolves to the response
+ */
+proto.shoddyraid.PoolServicePromiseClient.prototype.beginUpload =
+    function(request, metadata) {
+  return this.client_.unaryCall(this.hostname_ +
+      '/shoddyraid.PoolService/BeginUpload',
+      request,
+      metadata || {},
+      methodDescriptor_PoolService_BeginUpload);
+};
+
+
+/**
+ * @const
+ * @type {!grpc.web.MethodDescriptor<
+ *   !proto.shoddyraid.AbortUploadRequest,
+ *   !proto.shoddyraid.AbortUploadResponse>}
+ */
+const methodDescriptor_PoolService_AbortUpload = new grpc.web.MethodDescriptor(
+  '/shoddyraid.PoolService/AbortUpload',
+  grpc.web.MethodType.UNARY,
+  proto.shoddyraid.AbortUploadRequest,
+  proto.shoddyraid.AbortUploadResponse,
+  /**
+   * @param {!proto.shoddyraid.AbortUploadRequest} request
+   * @return {!Uint8Array}
+   */
+  function(request) {
+    return request.serializeBinary();
+  },
+  proto.shoddyraid.AbortUploadResponse.deserializeBinary
+);
+
+
+/**
+ * @param {!proto.shoddyraid.AbortUploadRequest} request The
+ *     request proto
+ * @param {?Object<string, string>} metadata User defined
+ *     call metadata
+ * @param {function(?grpc.web.RpcError, ?proto.shoddyraid.AbortUploadResponse)}
+ *     callback The callback function(error, response)
+ * @return {!grpc.web.ClientReadableStream<!proto.shoddyraid.AbortUploadResponse>|undefined}
+ *     The XHR Node Readable Stream
+ */
+proto.shoddyraid.PoolServiceClient.prototype.abortUpload =
+    function(request, metadata, callback) {
+  return this.client_.rpcCall(this.hostname_ +
+      '/shoddyraid.PoolService/AbortUpload',
+      request,
+      metadata || {},
+      methodDescriptor_PoolService_AbortUpload,
+      callback);
+};
+
+
+/**
+ * @param {!proto.shoddyraid.AbortUploadRequest} request The
+ *     request proto
+ * @param {?Object<string, string>=} metadata User defined
+ *     call metadata
+ * @return {!Promise<!proto.shoddyraid.AbortUploadResponse>}
+ *     Promise that resolves to the response
+ */
+proto.shoddyraid.PoolServicePromiseClient.prototype.abortUpload =
+    function(request, metadata) {
+  return this.client_.unaryCall(this.hostname_ +
+      '/shoddyraid.PoolService/AbortUpload',
+      request,
+      metadata || {},
+      methodDescriptor_PoolService_AbortUpload);
 };
 
 

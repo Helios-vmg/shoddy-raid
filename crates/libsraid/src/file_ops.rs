@@ -262,3 +262,14 @@ fn add_directory_with_tx(
 
     Ok(())
 }
+
+/// Creates an empty directory in the pool. No data is written to disk — this
+/// only creates a directory entry (and any missing intermediate directories)
+/// in the database. Returns true if the directory was created, false if it
+/// already existed as a directory. Errors if the path exists as a file.
+pub fn create_directory(conn: &mut Connection, dst_path: &[&str]) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let result = db::create_directory_with_tx(&tx, dst_path)?;
+    tx.commit()?;
+    Ok(result)
+}

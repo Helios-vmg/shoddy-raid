@@ -77,6 +77,8 @@ async fn main() -> Result<()> {
         "gated admin ChangePassword must be a grantable permission");
     assert!(perms.iter().any(|p| p == "PoolService/Upload"),
         "single upload permission must be a grantable permission");
+    assert!(perms.iter().any(|p| p == "PoolService/CreateDirectory"),
+        "CreateDirectory must be a grantable permission");
     println!("LIST_PERMISSIONS: {} entries ({} shown)", perms.len(), &perms[..3].join(","));
 
     // 1. Info (requires PoolService/Info — granted by root's full permission list).
@@ -438,6 +440,57 @@ async fn main() -> Result<()> {
     }, &token)).await?.into_inner();
     assert!(r.committed, "retry must commit");
     println!("UPLOAD: up4/d.txt committed after early-end retry");
+
+    // 11. CreateDirectory (gated by PoolService/CreateDirectory).
+    // Idempotent assertions so the smoke test also passes against a pool that
+    // already carries these paths from an earlier run.
+    let resp = pool.create_directory(with_session(pb::CreateDirectoryRequest {
+        path_components: vec!["cdtest".to_string(), "nested".to_string()],
+    }, &token)).await?.into_inner();
+    println!("CREATEDIR: cdtest/nested -> created={}", resp.created);
+
+    // A second call on the same (now existing) directory must succeed and
+    // report created=false.
+    let resp = pool.create_directory(with_session(pb::CreateDirectoryRequest {
+        path_components: vec!["cdtest".to_string(), "nested".to_string()],
+    }, &token)).await?.into_inner();
+    assert!(!resp.created, "existing directory must report created=false");
+    println!("CREATEDIR: cdtest/nested (repeat) -> created={} (idempotent)", resp.created);
+
+    // The new directory must be visible in the pool filesystem.
+    let resp = pool.list_directory(with_session(pb::ListDirectoryRequest {
+        path_components: vec!["cdtest".to_string()],
+    }, &token)).await?.into_inner();
+    assert!(resp.entries.iter().any(|e| e.name == "nested" && e.is_dir),
+        "cdtest/nested must be listed as a directory");
+    println!("CREATEDIR: cdtest/ lists nested dir");
+
+    // Conflict: creating a directory where a file already exists (up/a.txt)
+    // must fail with ALREADY_EXISTS.
+    let err = pool.create_directory(with_session(pb::CreateDirectoryRequest {
+        path_components: vec!["up".to_string(), "a.txt".to_string()],
+    }, &token)).await.unwrap_err();
+    println!("CREATEDIR: conflict on up/a.txt -> code={:?} message={:?}", err.code(), err.message());
+    assert_eq!(err.code(), tonic::Code::AlreadyExists, "file-name conflict must be AlreadyExists");
+
+    // Empty path_components is a client error.
+    let err = pool.create_directory(with_session(pb::CreateDirectoryRequest {
+        path_components: Vec::<String>::new(),
+    }, &token)).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "empty path must be invalid_argument");
+    println!("CREATEDIR: empty path -> code={:?}", err.code());
+
+    // Enforcement: a user without the PoolService/CreateDirectory grant is
+    // denied (bob's effective set is only PoolService/Info at this point).
+    let bob_token3 = auth.authenticate(pb::AuthenticateRequest {
+        username: "bob".to_string(),
+        password: "bobpass".to_string(),
+    }).await?.into_inner().token;
+    let err = pool.create_directory(with_session(pb::CreateDirectoryRequest {
+        path_components: vec!["cdtest".to_string(), "denied".to_string()],
+    }, &bob_token3)).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "ungranted CreateDirectory must be denied");
+    println!("CREATEDIR: bob (no grant) -> code={:?} (permission_denied)", err.code());
 
     println!("ALL CHECKS PASSED");
     Ok(())

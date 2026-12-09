@@ -342,6 +342,60 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
         }
     });
 
+    ui.horizontal(|ui| {
+        if ui.button("📁 New folder").clicked() {
+            app.show_new_folder = true;
+            app.new_folder_name.clear();
+        }
+    });
+
+    // Inline "new folder" prompt: name the directory to create inside the
+    // current path (the daemon creates missing intermediate directories too).
+    if app.show_new_folder {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("New folder in");
+                let shown = if app.current_path.is_empty() { "root".to_string() } else { app.current_path.join("/") };
+                ui.strong(shown);
+            });
+            let mut create_requested = false;
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                let resp = ui.text_edit_singleline(&mut app.new_folder_name);
+                // Enter in the name field creates (same as clicking Create).
+                // egui drops focus on the frame Enter is pressed, so detect it
+                // via lost_focus() + key_pressed(Enter) — the documented idiom.
+                if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)) {
+                    create_requested = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Create").clicked() {
+                    create_requested = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    app.show_new_folder = false;
+                    app.new_folder_name.clear();
+                }
+            });
+            if create_requested {
+                let name = app.new_folder_name.trim().to_string();
+                if name.is_empty() {
+                    app.status = "Folder name must not be empty".to_string();
+                } else {
+                    let mut path = app.current_path.clone();
+                    // Allow nested names (e.g. "a/b") in one prompt.
+                    for comp in name.split('/') {
+                        if !comp.is_empty() {
+                            path.push(comp.to_string());
+                        }
+                    }
+                    app.send(Command::CreateDirectory { path });
+                }
+            }
+        });
+    }
+
     ui.separator();
 
     // Upload status. Drag-and-drop is the upload path (see handle_drops);

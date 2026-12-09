@@ -152,7 +152,7 @@ The protocol is defined in `crates/daemon/proto/pool.proto` and
 | `Info`            | unary             | Pool geometry, capacity, efficiency, and disk information.                  |
 | `ReadFile`        | server-streaming  | Reads a file back from the pool. Streams 1 MiB max contiguous data chunks, followed by a final chunk carrying status (unrecoverable superblocks, whole-file hash match, aborted-and-deleted). |
 | `AddFile`         | unary             | Adds a local file to the pool. Returns whether it replaced an existing file. |
-| `AddDirectory`    | unary             | Recursively adds a local directory to the pool.                             |
+| `CreateDirectory` | unary             | Creates an empty directory in the pool filesystem. Idempotent for existing directories — returns `created=false`; errors with `ALREADY_EXISTS` if the path exists as a file. |
 | `DeleteFile`      | unary             | Deletes a file from the pool (DB record removal, superblock reset).         |
 | `Scrub`           | unary             | Whole-pool integrity check and repair. Supports `dry_run`.                  |
 | `SelectiveScrub`  | unary             | Integrity check on a selection of files. **Not implemented yet** — returns `UNIMPLEMENTED` ("not implemented"). |

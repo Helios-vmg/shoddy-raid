@@ -70,6 +70,15 @@ enum Commands {
         #[arg(long)]
         all_or_nothing: Option<i64>,
     },
+    /// Create an empty directory in the pool
+    CreateDirectory {
+        /// Path to the SQLite database
+        db_path: PathBuf,
+
+        /// Name of the directory to create in the pool filesystem
+        #[arg(short, long)]
+        name: String,
+    },
     /// Scrub the pool and verify data integrity
     Scrub {
         /// Path to the SQLite database
@@ -180,6 +189,26 @@ fn main() -> Result<()> {
                 .with_context(|| format!("Failed to open pool at {db_path:?}"))?;
             raid.add_directory(&dir_path, &dst_path, force, aon)
                 .context("Failed to add directory to pool")?;
+
+            println!(
+                "  Directory '{}' successfully added to pool",
+                dst_path.display()
+            );
+        }
+        Commands::CreateDirectory { db_path, name } => {
+            let dst_path = PathBuf::from(&name);
+
+            let mut raid = LibSRaid::open(&db_path)
+                .with_context(|| format!("Failed to open pool at {db_path:?}"))?;
+            let created = raid
+                .create_directory(&dst_path)
+                .context("Failed to create directory in pool")?;
+
+            println!(
+                "  Directory '{}' successfully {}",
+                dst_path.display(),
+                if created { "created in" } else { "already existed in" }
+            );
         }
         Commands::Scrub { db_path } => {
             let mut raid = LibSRaid::open(&db_path)
