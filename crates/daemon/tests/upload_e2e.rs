@@ -48,15 +48,59 @@ fn with_session<T>(message: T, token: &str) -> tonic::Request<T> {
 }
 
 /// Wraps a bounded-channel receiver as the WriteUploadFile RPC's message
-/// stream (the same lazy mechanism the GUI now uses): chunks are produced on
-/// demand, so the client never holds the whole file in memory.
-fn upload_stream(rx: tokio::sync::mpsc::Receiver<pb::WriteUploadFileChunk>, token: &str) -> tonic::Request<tokio_stream::wrappers::ReceiverStream<pb::WriteUploadFileChunk>> {
+/// stream (the same lazy mechanism the GUI uses): batched chunk messages are
+/// produced on demand, so the client never holds the whole upload in memory.
+fn upload_stream(rx: tokio::sync::mpsc::Receiver<pb::WriteUploadFileRequest>, token: &str) -> tonic::Request<tokio_stream::wrappers::ReceiverStream<pb::WriteUploadFileRequest>> {
     let mut map = MetadataMap::new();
     map.insert("shoddyraid-session", token.parse().unwrap());
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let mut request = tonic::Request::new(stream);
     *request.metadata_mut() = map;
     request
+}
+
+/// Bundles per-entry data (in send order) into WriteUploadFileRequest messages
+/// of ~1 MiB each. Chunks cross entry boundaries freely — the daemon processes
+/// them in arrival order and enforces virtual write_order itself, so a single
+/// message may carry the tail of one file and the head of another (exactly
+/// what makes thousands of small files cheap).
+fn bundle_messages(session_id: &str, ordered: &[(u32, &[u8])]) -> Vec<pb::WriteUploadFileRequest> {
+    const BATCH_BYTES: usize = 1024 * 1024; // ~1 MiB of data per message
+    let mut messages: Vec<pb::WriteUploadFileRequest> = Vec::new();
+    let mut chunks: Vec<pb::WriteUploadFileChunk> = Vec::new();
+    let mut bytes: usize = 0;
+    for (entry_index, data) in ordered {
+        for piece in data.chunks(1024 * 1024) {
+            if !chunks.is_empty() && bytes + piece.len() > BATCH_BYTES {
+                messages.push(pb::WriteUploadFileRequest { chunks: std::mem::take(&mut chunks) });
+                bytes = 0;
+            }
+            chunks.push(pb::WriteUploadFileChunk {
+                session_id: session_id.to_string(),
+                entry_index: *entry_index,
+                data: piece.to_vec(),
+            });
+            bytes += piece.len();
+        }
+    }
+    if !chunks.is_empty() {
+        messages.push(pb::WriteUploadFileRequest { chunks });
+    }
+    messages
+}
+
+/// Sends pre-bundled WriteUploadFileRequest messages over one RPC (bounded
+/// channel + background thread, the same lazy pattern as the GUI).
+fn send_messages(messages: Vec<pb::WriteUploadFileRequest>, token: &str) -> tonic::Request<tokio_stream::wrappers::ReceiverStream<pb::WriteUploadFileRequest>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteUploadFileRequest>(2);
+    std::thread::spawn(move || {
+        for m in messages {
+            if tx.blocking_send(m).is_err() {
+                break; // consumer dropped
+            }
+        }
+    });
+    upload_stream(rx, token)
 }
 
 /// Splits `data` into ≤1 MiB chunks and uploads it as one entry in a fresh
@@ -96,31 +140,18 @@ async fn upload_one(
     }
     let session_id = b.session_id;
 
-    // Feed ≤1 MiB chunks into a bounded channel from a background thread (the
-    // same lazy pattern as the GUI), so this exercises the streaming path.
-    const CHUNK: usize = 1024 * 1024;
-    let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteUploadFileChunk>(2);
-    std::thread::spawn(move || {
-        for piece in data.chunks(CHUNK) {
-            if tx.blocking_send(pb::WriteUploadFileChunk {
-                session_id: session_id.clone(),
-                entry_index: 0,
-                data: piece.to_vec(),
-            }).is_err() {
-                break; // consumer dropped
-            }
-        }
-    });
-
-    let resp = pool.write_upload_file(upload_stream(rx, token)).await?;
+    // Bundle the file's data into ~1 MiB messages and send it in ONE RPC.
+    let ordered: Vec<(u32, &[u8])> = vec![(0, &data)];
+    let messages = bundle_messages(&session_id, &ordered);
+    let resp = pool.write_upload_file(send_messages(messages, token)).await?;
     Ok(resp.into_inner())
 }
 
-/// Uploads several files in ONE session, honoring the daemon's write_order:
-/// virtual entries (small files) are sent first, in the order the daemon
-/// returned (they pack into a shared container stream, so order matters);
-/// physical entries follow in declaration order. Returns the daemon's result
-/// for the last entry (which triggers the commit).
+/// Uploads several files in ONE session and ONE WriteUploadFile RPC,
+/// honoring the daemon's write_order: virtual entries (small files) are sent
+/// first, in the order the daemon returned (they pack into a shared container
+/// stream, so order matters); physical entries follow in declaration order.
+/// The daemon commits when the single stream ends with every entry complete.
 async fn upload_many(
     pool: &mut PoolServiceClient<Channel>,
     token: &str,
@@ -158,29 +189,12 @@ async fn upload_many(
         }
     }
 
-    let mut last = None;
-    for idx in order {
-        let (path, data) = &files[idx];
-        let _ = path;
-        const CHUNK: usize = 1024 * 1024;
-        let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteUploadFileChunk>(2);
-        let sid = session_id.clone();
-        let data = data.clone();
-        std::thread::spawn(move || {
-            for piece in data.chunks(CHUNK) {
-                if tx.blocking_send(pb::WriteUploadFileChunk {
-                    session_id: sid.clone(),
-                    entry_index: idx as u32,
-                    data: piece.to_vec(),
-                }).is_err() {
-                    break;
-                }
-            }
-        });
-        let resp = pool.write_upload_file(upload_stream(rx, token)).await?;
-        last = Some(resp.into_inner());
-    }
-    Ok(last.unwrap())
+    // Bundle ALL entries' data into ~1 MiB messages and send them in ONE RPC —
+    // the daemon commits when the stream ends with every entry complete.
+    let ordered: Vec<(u32, &[u8])> = order.iter().map(|&idx| (idx as u32, files[idx].1.as_slice())).collect();
+    let messages = bundle_messages(&session_id, &ordered);
+    let resp = pool.write_upload_file(send_messages(messages, token)).await?;
+    Ok(resp.into_inner())
 }
 
 /// Reads a file back from the pool and verifies size + whole-file hash.
@@ -407,16 +421,14 @@ async fn check_early_end_releases_reservation(pool: &mut PoolServiceClient<Chann
     let begin = pool.begin_upload(request).await?;
     let sid = begin.into_inner().session_id;
     // ...but send only a tiny first chunk then end the stream (early end).
-    let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteUploadFileChunk>(2);
-    std::thread::spawn(move || {
-        let _ = tx.blocking_send(pb::WriteUploadFileChunk {
+    let messages = vec![pb::WriteUploadFileRequest {
+        chunks: vec![pb::WriteUploadFileChunk {
             session_id: sid.clone(),
             entry_index: 0,
-            data: vec![0u8; 1024],
-        });
-        // sender dropped here => stream ends early (only 1 KiB of 2 MiB)
-    });
-    match pool.write_upload_file(upload_stream(rx, token)).await {
+            data: vec![0u8; 1024], // only 1 KiB of the declared 2 MiB
+        }],
+    }];
+    match pool.write_upload_file(send_messages(messages, token)).await {
         Ok(_) => println!("LEAK-CHECK: early-end unexpectedly succeeded"),
         Err(e) => println!("LEAK-CHECK: early-end failed as expected ({})", e.message()),
     }
@@ -512,15 +524,14 @@ async fn check_out_of_order_rejected(pool: &mut PoolServiceClient<Channel>, toke
     let b = begin.into_inner();
     let sid = b.session_id;
     // Send entry 1 (the larger) first, violating the order.
-    let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteUploadFileChunk>(2);
-    std::thread::spawn(move || {
-        let _ = tx.blocking_send(pb::WriteUploadFileChunk {
+    let messages = vec![pb::WriteUploadFileRequest {
+        chunks: vec![pb::WriteUploadFileChunk {
             session_id: sid.clone(),
             entry_index: 1,
             data: vec![0u8; 80_000],
-        });
-    });
-    match pool.write_upload_file(upload_stream(rx, token)).await {
+        }],
+    }];
+    match pool.write_upload_file(send_messages(messages, token)).await {
         Ok(_) => anyhow::bail!("out-of-order virtual write must be rejected"),
         Err(e) => println!("OUT-OF-ORDER: rejected as expected ({})", e.message()),
     }
@@ -595,28 +606,13 @@ async fn upload_bulk_session(
         }
     }
 
-    let mut last = None;
-    for idx in order {
-        let data = &files[idx].1;
-        const CHUNK: usize = 1024 * 1024;
-        let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteUploadFileChunk>(2);
-        let sid = session_id.clone();
-        let data = data.clone();
-        std::thread::spawn(move || {
-            for piece in data.chunks(CHUNK) {
-                if tx.blocking_send(pb::WriteUploadFileChunk {
-                    session_id: sid.clone(),
-                    entry_index: idx as u32,
-                    data: piece.to_vec(),
-                }).is_err() {
-                    break;
-                }
-            }
-        });
-        let resp = pool.write_upload_file(upload_stream(rx, token)).await?;
-        last = Some(resp.into_inner());
-    }
-    Ok(last.unwrap())
+    // Bundle ALL entries' data into ~1 MiB messages and send them in ONE RPC —
+    // this is the exact pattern that makes thousands of small files cheap: a
+    // single gRPC call, as few frames as the bundling allows.
+    let ordered: Vec<(u32, &[u8])> = order.iter().map(|&idx| (idx as u32, files[idx].1.as_slice())).collect();
+    let messages = bundle_messages(&session_id, &ordered);
+    let resp = pool.write_upload_file(send_messages(messages, token)).await?;
+    Ok(resp.into_inner())
 }
 
 /// Reads every `files` entry back from the pool and asserts byte-for-byte

@@ -40,7 +40,10 @@ struct UploadSession {
     entries: Vec<UploadEntryMeta>,
     /// Indices of entries that have reached their declared size.
     complete_entries: HashSet<usize>,
-    /// Indices of entries with an active WriteUploadFile stream (at most one).
+    /// Entries with an active WriteUploadFile stream (at most one stream per
+    /// entry). A second concurrent stream claiming the same entry is rejected,
+    /// so no entry's bytes can be appended twice — and virtual entries cannot
+    /// race past the write_order cursor.
     active_streams: HashSet<usize>,
     /// Finalized whole-file BLAKE3 hashes, keyed by entry index, filled in as
     /// each entry's write stream completes. Consumed at commit.
@@ -98,6 +101,38 @@ struct VirtualContainerStream {
     buf: Vec<u8>,
     /// Index into the container's superblock IDs of the next flush target.
     next_sb: usize,
+}
+
+/// Per-entry write state for one WriteUploadFile stream: the entry's BLAKE3
+/// hasher (whole-file hash), bytes received so far, and — for physical
+/// entries only — the unflushed superblock tail plus the index of the next
+/// superblock to fill. Virtual entries leave sb_buffer/sb_index unused (their
+/// bytes flow into the shared container stream instead).
+struct EntryWriteState {
+    hasher: blake3::Hasher,
+    received: u64,
+    sb_buffer: Vec<u8>,
+    sb_index: usize,
+}
+
+impl EntryWriteState {
+    fn new() -> Self {
+        EntryWriteState {
+            hasher: blake3::Hasher::new(),
+            received: 0,
+            sb_buffer: Vec::new(),
+            sb_index: 0,
+        }
+    }
+}
+
+/// A cheap snapshot of one session entry's immutable metadata for the duration
+/// of a WriteUploadFile stream (file_size, superblock IDs, virtual flag) —
+/// taken under the coordinator read lock so chunk processing never holds it.
+struct EntryMetaSnapshot {
+    file_size: u64,
+    superblock_ids: Vec<u64>,
+    is_virtual: bool,
 }
 
 impl UploadSession {
@@ -404,6 +439,13 @@ impl DaemonState {
         } else {
             Err(Status::permission_denied(format!("Missing permission {}", rpc_name)))
         }
+    }
+
+    /// Releases a session's reservations (superblocks + paths). Called on
+    /// every failure path of WriteUploadFile so no reservation leaks.
+    async fn release_session(&self, session_id: &str) {
+        let mut uploads = self.uploads.write().await;
+        uploads.release(session_id);
     }
 }
 
@@ -1122,256 +1164,309 @@ impl PoolService for DaemonState {
 
     async fn write_upload_file(
         &self,
-        request: Request<tonic::Streaming<pb::WriteUploadFileChunk>>,
+        request: Request<tonic::Streaming<pb::WriteUploadFileRequest>>,
     ) -> Result<Response<pb::WriteUploadFileResult>, Status> {
         self.require_permission(request.metadata(), "PoolService/Upload").await?;
         let mut stream = request.into_inner();
 
-        // Read the first message to learn the session_id and entry_index.
+        // Read the first message to learn the session_id (every chunk carries
+        // it, so any one works).
         let first = stream.message().await;
         let first = match first {
             Ok(Some(m)) => m,
             Ok(None) => return Err(Status::invalid_argument("WriteUploadFile stream was empty")),
             Err(e) => return Err(Status::cancelled(format!("Stream error: {}", e))),
         };
-        let session_id = first.session_id.clone();
-        let entry_index = first.entry_index as usize;
+        if first.chunks.is_empty() {
+            return Err(Status::invalid_argument("WriteUploadFile message carried no chunks"));
+        }
+        let session_id = first.chunks[0].session_id.clone();
 
-        // Fetch the entry metadata (file_size, superblock_ids), the session's
-        // pre-opened disks + geometry, and register this stream as active for
-        // the entry (at most one active stream per entry). For virtual entries
-        // also grab the shared container state (buffer/hash/superblocks) that
-        // all of this session's virtual files write into.
-        let (file_size, superblock_ids, logical_superblock_size, geom, disks, is_virtual, container_stream, container_hasher, container_sb_ids) = {
-            let mut uploads = self.uploads.write().await;
-            let session = uploads.sessions.get(&session_id);
-            if session.is_none() {
-                return Err(Status::not_found("Unknown upload session"));
-            }
-            let session = session.unwrap();
-            if session.active_streams.contains(&entry_index) {
-                return Err(Status::failed_precondition("Entry already has an active write stream"));
-            }
-            if entry_index >= session.entries.len() {
-                return Err(Status::invalid_argument("entry_index out of range"));
-            }
-            if session.complete_entries.contains(&entry_index) {
-                return Err(Status::failed_precondition("Entry is already complete"));
-            }
-            let meta = session.entries[entry_index].clone();
-            // In-order enforcement for virtual entries (Option A): a virtual
-            // file may only begin its write stream when it is the next one in
-            // write_order. This guarantees the shared container stream is
-            // appended in the exact order its offsets were precomputed.
-            if meta.is_virtual {
-                let expected = session.write_order.get(session.next_virtual_write).copied();
-                if expected != Some(entry_index) {
-                    return Err(Status::failed_precondition(format!(
-                        "Virtual entries must be written in order: expected entry {}, got {}",
-                        expected.map(|e| e.to_string()).unwrap_or_else(|| "none".to_string()),
-                        entry_index
-                    )));
-                }
-            }
-            let logical_superblock_size = session.logical_superblock_size;
-            // Clone the session's pre-opened disk handles and geometry (both
-            // cheap: Arc clone + Copy) so this stream never re-opens a disk or
-            // re-queries the DB per superblock. The inner mutex serializes
-            // writes across concurrent entry streams of the same session.
-            let geom = session.geom.clone();
-            // Clone the session's pre-opened disk handle sets (cheap Arc
-            // clones) so this stream never re-opens a disk or re-queries the DB
-            // per superblock. Each set serves at most one in-flight block.
-            let disks: Vec<std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>> = session.disks.iter().map(|d| d.clone()).collect();
-            let container_stream = session.container_stream.clone();
-            let container_hasher = session.container_hasher.clone();
-            let container_sb_ids = session.container_superblock_ids.clone();
-            uploads.sessions.get_mut(&session_id).unwrap().active_streams.insert(entry_index);
-            (meta.file_size, meta.superblock_ids, logical_superblock_size, geom, disks, meta.is_virtual, container_stream, container_hasher, container_sb_ids)
+        // Snapshot the session's entry metadata (file_size, superblock_ids),
+        // geometry, pre-opened disks and shared container state. The disks are
+        // opened ONCE at BeginUpload; no raid lock is needed for the writes
+        // (the session's reservations guarantee exclusive use of its
+        // superblocks).
+        let (entries_meta, logical_superblock_size, geom, disks, container_stream, container_hasher, container_sb_ids) = {
+            let uploads = self.uploads.read().await;
+            let session = match uploads.sessions.get(&session_id) {
+                Some(s) => s,
+                None => return Err(Status::not_found("Unknown upload session")),
+            };
+            (
+                session.entries.iter().map(|e| EntryMetaSnapshot {
+                    file_size: e.file_size,
+                    superblock_ids: e.superblock_ids.clone(),
+                    is_virtual: e.is_virtual,
+                }).collect::<Vec<_>>(),
+                session.logical_superblock_size,
+                session.geom.clone(),
+                // Clone the pre-opened disk handle sets (cheap Arc clones) so
+                // this stream never re-opens a disk or re-queries the DB per
+                // superblock. Each set serves at most one in-flight block.
+                session.disks.iter().map(|d| d.clone()).collect::<Vec<_>>(),
+                session.container_stream.clone(),
+                session.container_hasher.clone(),
+                session.container_superblock_ids.clone(),
+            )
         };
 
-        // Virtual entries write into the shared container stream (in-order,
-        // enforced by completion order), not their own superblocks. Dispatch to
-        // the dedicated handler; physical entries fall through below.
-        if is_virtual {
-            return self.write_virtual_entry(
-                stream, first, session_id, entry_index, file_size, logical_superblock_size, geom, disks, container_stream, container_hasher, container_sb_ids,
-            ).await;
-        }
-
-        // Process the stream: feed chunks to a local BLAKE3 hasher and write
-        // full logical superblocks to disk as they fill. The disks were opened
-        // once at BeginUpload; no raid lock is needed for the writes (the
-        // session's reservations guarantee exclusive use of its superblocks).
-        let mut hasher = blake3::Hasher::new();
-        let mut received: u64 = 0;
-        let mut sb_buffer: Vec<u8> = Vec::new();
-        let mut sb_index: usize = 0;
-        // Parallel block pipeline: each full logical superblock is submitted to
-        // a blocking worker (parity + subblock hashes + single-write-per-disk),
-        // up to UPLOAD_BLOCK_WINDOW in flight. The whole-file hash stays
-        // sequential at arrival order — blake3 has no parallel-combine API, and
-        // hashing ≤1 MiB chunks is cheap next to the network receive.
+        // Per-entry state for the duration of this stream: one hasher, byte
+        // counter and superbook buffer per entry (physical entries only —
+        // virtuals write into the shared container). Entries are created on
+        // first chunk arrival; a single parallel pipeline serves all of them.
+        let mut states: HashMap<usize, EntryWriteState> = HashMap::new();
         let mut pipeline = BlockPipeline::new(&disks, &geom);
 
-        // Process a single chunk: bounds-check, hash in arrival order, buffer,
-        // and submit full superblocks to the parallel pipeline. (Reservation
-        // release on failure is the caller's job.)
-        async fn process_chunk(
-            chunk: pb::WriteUploadFileChunk,
-            entry_index: usize,
-            file_size: u64,
+        // Process one message's chunks in order. Each chunk is routed to its
+        // entry's state (created on first sight), bounds-checked, hashed in
+        // arrival order, and buffered; full logical superblocks are submitted
+        // to the parallel pipeline as they fill. Virtual entries append into
+        // the shared container stream instead of their own superblocks — the
+        // write_order cursor is enforced at first-chunk time (see below).
+        async fn process_request(
+            req: pb::WriteUploadFileRequest,
+            daemon: &DaemonState,
+            session_id: &str,
+            entries_meta: &[EntryMetaSnapshot],
             logical_superblock_size: u64,
-            superblock_ids: &[u64],
+            container_stream: &std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
+            container_hasher: &std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
+            container_sb_ids: &[u64],
+            states: &mut HashMap<usize, EntryWriteState>,
             pipeline: &mut BlockPipeline,
-            hasher: &mut blake3::Hasher,
-            received: &mut u64,
-            sb_buffer: &mut Vec<u8>,
-            sb_index: &mut usize,
         ) -> Result<()> {
-            if chunk.entry_index as usize != entry_index {
-                return Err(anyhow::anyhow!("Chunk entry_index does not match stream entry"));
-            }
-            if *received + chunk.data.len() as u64 > file_size {
-                return Err(anyhow::anyhow!("Received more bytes than declared size"));
-            }
-            *received += chunk.data.len() as u64;
-            hasher.update(&chunk.data);
-            sb_buffer.extend_from_slice(&chunk.data);
-            while sb_buffer.len() >= logical_superblock_size as usize {
-                let buf = sb_buffer[..logical_superblock_size as usize].to_vec();
-                let sb_id = superblock_ids[*sb_index];
-                // Submit to a blocking worker; the window bounds in-flight
-                // blocks. On failure the caller releases the reservation.
-                pipeline.submit(*sb_index, sb_id, buf).await?;
-                *sb_index += 1;
-                sb_buffer.drain(..logical_superblock_size as usize);
+            for chunk in req.chunks {
+                let entry_index = chunk.entry_index as usize;
+                if entry_index >= entries_meta.len() {
+                    return Err(anyhow::anyhow!("entry_index {} out of range", entry_index));
+                }
+                let meta = &entries_meta[entry_index];
+
+                // First chunk for this entry: register the stream (rejects a
+                // second concurrent claim) and, for virtual entries, enforce
+                // write_order — a virtual file may only begin once all earlier
+                // virtual files are complete. This guarantees the shared
+                // container stream is appended in the exact order its offsets
+                // were precomputed.
+                if !states.contains_key(&entry_index) {
+                    let mut uploads = daemon.uploads.write().await;
+                    let session = match uploads.sessions.get_mut(session_id) {
+                        Some(s) => s,
+                        None => return Err(anyhow::anyhow!("Unknown upload session")),
+                    };
+                    if session.active_streams.contains(&entry_index) {
+                        return Err(anyhow::anyhow!("Entry {} already has an active write stream", entry_index));
+                    }
+                    if session.complete_entries.contains(&entry_index) {
+                        return Err(anyhow::anyhow!("Entry {} is already complete", entry_index));
+                    }
+                    if meta.is_virtual {
+                        let expected = session.write_order.get(session.next_virtual_write).copied();
+                        if expected != Some(entry_index) {
+                            return Err(anyhow::anyhow!(
+                                "Virtual entries must be written in order: expected entry {}, got {}",
+                                expected.map(|e| e.to_string()).unwrap_or_else(|| "none".to_string()),
+                                entry_index
+                            ));
+                        }
+                    }
+                    session.active_streams.insert(entry_index);
+                }
+
+                if meta.is_virtual {
+                    // Append to the shared container stream, feed this entry's
+                    // own hasher, and submit full logical superblocks cut from
+                    // the shared buffer. The container mutex guards only the
+                    // buffer bookkeeping — no disk IO happens while holding it.
+                    let st = states.entry(entry_index).or_insert_with(EntryWriteState::new);
+                    if st.received + chunk.data.len() as u64 > meta.file_size {
+                        return Err(anyhow::anyhow!("Received more bytes than declared size for entry {}", entry_index));
+                    }
+                    st.received += chunk.data.len() as u64;
+                    st.hasher.update(&chunk.data);
+
+                    let mut cs = container_stream.lock().await;
+                    cs.buf.extend_from_slice(&chunk.data);
+                    let mut flushed: Vec<(usize, u64, Vec<u8>)> = Vec::new();
+                    while cs.buf.len() >= logical_superblock_size as usize {
+                        if cs.next_sb >= container_sb_ids.len() {
+                            return Err(anyhow::anyhow!("Container stream exhausted its reserved superblocks"));
+                        }
+                        let sb_id = container_sb_ids[cs.next_sb];
+                        let buf = cs.buf[..logical_superblock_size as usize].to_vec();
+                        cs.buf.drain(..logical_superblock_size as usize);
+                        flushed.push((cs.next_sb, sb_id, buf));
+                        cs.next_sb += 1;
+                    }
+                    drop(cs);
+
+                    for (slot, sb_id, buf) in flushed {
+                        // The shared hasher accumulates the whole concatenated
+                        // stream — its digest becomes the container's stored
+                        // hash at commit.
+                        let mut ch = container_hasher.lock().await;
+                        ch.update(&buf);
+                        drop(ch);
+                        pipeline.submit(slot, sb_id, buf).await?;
+                    }
+
+                    // This virtual entry just reached its declared size:
+                    // advance the write_order cursor so the NEXT virtual entry
+                    // may begin (the container stream is now fully appended in
+                    // order up to this point).
+                    if st.received == meta.file_size {
+                        let mut uploads = daemon.uploads.write().await;
+                        if let Some(session) = uploads.sessions.get_mut(session_id) {
+                            session.next_virtual_write += 1;
+                        }
+                    }
+                } else {
+                    // Physical entry: buffer into its own superblock stream and
+                    // submit full logical superblocks to the pipeline.
+                    let st = states.entry(entry_index).or_insert_with(EntryWriteState::new);
+                    if st.received + chunk.data.len() as u64 > meta.file_size {
+                        return Err(anyhow::anyhow!("Received more bytes than declared size for entry {}", entry_index));
+                    }
+                    st.received += chunk.data.len() as u64;
+                    st.hasher.update(&chunk.data);
+                    st.sb_buffer.extend_from_slice(&chunk.data);
+                    while st.sb_buffer.len() >= logical_superblock_size as usize {
+                        let buf = st.sb_buffer[..logical_superblock_size as usize].to_vec();
+                        let sb_id = meta.superblock_ids[st.sb_index];
+                        pipeline.submit(st.sb_index, sb_id, buf).await?;
+                        st.sb_index += 1;
+                        st.sb_buffer.drain(..logical_superblock_size as usize);
+                    }
+                }
             }
             Ok(())
         }
 
-        if let Err(e) = process_chunk(first, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut pipeline, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
-            // Any failure here (bounds check, mismatch, write error) must release
-            // the reservation so it isn't leaked.
-            let mut uploads = self.uploads.write().await;
-            uploads.release(&session_id);
+        // First message (already read above to learn the session_id).
+        if let Err(e) = process_request(first, self, &session_id, &entries_meta, logical_superblock_size, &container_stream, &container_hasher, &container_sb_ids, &mut states, &mut pipeline).await {
+            self.release_session(&session_id).await;
             return Err(Status::invalid_argument(e.to_string()));
         }
 
-        // Process remaining chunks.
+        // Remaining messages.
         loop {
             let msg = stream.message().await;
             match msg {
-                Ok(Some(chunk)) => {
-                    if let Err(e) = process_chunk(chunk, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut pipeline, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
-                        // Any failure here must release the reservation so it isn't leaked.
-                        let mut uploads = self.uploads.write().await;
-                        uploads.release(&session_id);
+                Ok(Some(req)) => {
+                    if req.chunks.is_empty() {
+                        self.release_session(&session_id).await;
+                        return Err(Status::invalid_argument("WriteUploadFile message carried no chunks"));
+                    }
+                    if let Err(e) = process_request(req, self, &session_id, &entries_meta, logical_superblock_size, &container_stream, &container_hasher, &container_sb_ids, &mut states, &mut pipeline).await {
+                        self.release_session(&session_id).await;
                         return Err(Status::invalid_argument(e.to_string()));
                     }
                 }
                 Ok(None) => break,
                 Err(e) => {
                     // Disconnect/cancel/transport failure: release the reservation.
-                    let mut uploads = self.uploads.write().await;
-                    uploads.release(&session_id);
+                    self.release_session(&session_id).await;
                     return Err(Status::cancelled(format!("Stream error: {}", e)));
                 }
             }
         }
 
-        // Stream ended cleanly. If the entry did not reach its declared size,
-        // this is an early end: release the reservation and fail.
-        if received != file_size {
-            let mut uploads = self.uploads.write().await;
-            uploads.release(&session_id);
-            return Err(Status::failed_precondition(format!(
-                "Upload stream ended early: received {} of {} bytes for entry {}",
-                received, file_size, entry_index
-            )));
+        let total_received: u64 = states.values().map(|st| st.received).sum();
+
+        // Stream ended cleanly. Every entry this stream carried must have
+        // reached its declared size — otherwise this is an early end:
+        // release and fail.
+        for (idx, st) in &states {
+            if st.received != entries_meta[*idx].file_size {
+                self.release_session(&session_id).await;
+                return Err(Status::failed_precondition(format!(
+                    "Upload stream ended early: received {} of {} bytes for entry {}",
+                    st.received, entries_meta[*idx].file_size, idx
+                )));
+            }
         }
 
-        // Every in-flight block of this entry must be on disk before it can
-        // be marked complete (commit may follow immediately).
+        // Flush each physical entry's remaining partial superblock (padded by
+        // write_superblock_to_disks) through the pipeline, then wait for every
+        // in-flight block — commit must never run while a block is still being
+        // written ("committed ⇒ data on disk").
+        for (idx, st) in states.iter_mut() {
+            if !st.sb_buffer.is_empty() {
+                let sb_id = entries_meta[*idx].superblock_ids[st.sb_index];
+                if let Err(e) = pipeline.submit(st.sb_index, sb_id, std::mem::take(&mut st.sb_buffer)).await {
+                    self.release_session(&session_id).await;
+                    return Err(Status::internal(format!("Failed to write superblock: {}", e)));
+                }
+            }
+        }
         if let Err(e) = pipeline.drain().await {
-            // Release the reservation so a failed write doesn't leak it
-            // (a leaked reservation blocks all future uploads until reset).
-            let mut uploads = self.uploads.write().await;
-            uploads.release(&session_id);
+            self.release_session(&session_id).await;
             return Err(Status::internal(format!("Failed to write superblock: {}", e)));
         }
 
-        // Flush any remaining partial superblock (padded by
-        // write_superblock_to_disks) through the same pipeline and wait for it.
-        if !sb_buffer.is_empty() {
-            let sb_id = superblock_ids[sb_index];
-            if let Err(e) = pipeline.submit(sb_index, sb_id, sb_buffer).await {
-                let mut uploads = self.uploads.write().await;
-                uploads.release(&session_id);
-                return Err(Status::internal(format!("Failed to write superblock: {}", e)));
-            }
-            if let Err(e) = pipeline.drain().await {
-                let mut uploads = self.uploads.write().await;
-                uploads.release(&session_id);
-                return Err(Status::internal(format!("Failed to write superblock: {}", e)));
-            }
-        }
-
-        // Finalize the entry's hash and mark it complete. If it is the last
-        // incomplete entry, commit the whole upload.
-        let final_hash = hex::encode(hasher.finalize().as_bytes());
-        let (all_complete, all_or_nothing, entries) = {
+        // Record this stream's finalized hashes and mark its entries complete.
+        // Zero-byte entries (never sent any chunk) get the empty-input BLAKE3
+        // hash, matching what a zero-length read would produce. The stream is
+        // the unit of completion: it must have delivered every entry of the
+        // session, otherwise release and fail.
+        let empty_hash = hex::encode(blake3::Hasher::new().finalize().as_bytes());
+        let (entries, all_or_nothing) = {
             let mut uploads = self.uploads.write().await;
-            let s = uploads.sessions.get_mut(&session_id).unwrap();
-            s.finalized_hashes.insert(entry_index, final_hash);
-            s.complete_entries.insert(entry_index);
-            s.active_streams.remove(&entry_index);
-            let all_complete = s.complete_entries.len() == s.entries.len();
-            (all_complete, s.all_or_nothing, s.entries.clone())
+            let session = match uploads.sessions.get_mut(&session_id) {
+                Some(s) => s,
+                None => return Err(Status::not_found("Unknown upload session")),
+            };
+            for (idx, st) in &states {
+                session.finalized_hashes.insert(*idx, hex::encode(st.hasher.finalize().as_bytes()));
+                session.complete_entries.insert(*idx);
+            }
+            for (idx, e) in session.entries.iter().enumerate() {
+                if e.file_size == 0 && !session.finalized_hashes.contains_key(&idx) {
+                    session.finalized_hashes.insert(idx, empty_hash.clone());
+                    session.complete_entries.insert(idx);
+                }
+            }
+            if session.complete_entries.len() != session.entries.len() {
+                drop(uploads);
+                self.release_session(&session_id).await;
+                return Err(Status::failed_precondition(
+                    "Upload stream ended with one or more entries incomplete",
+                ));
+            }
+            (session.entries.clone(), session.all_or_nothing)
         };
 
-        if all_complete {
-            let mut raid = self.raid.lock().await;
-            // A mixed session may reach this point with its virtual entries
-            // already complete (this physical entry finished last), so the
-            // container must be flushed + hashed here too when one exists.
-            let (finalized_hashes, has_virtual, container_hash, container_sb_ids) = {
-                let uploads = self.uploads.read().await;
-                let s = uploads.sessions.get(&session_id).unwrap();
-                let fh = s.finalized_hashes.clone();
-                let hv = s.entries.iter().any(|e| e.is_virtual);
-                // Flush the container's tail to disk and finalize its hash —
-                // safe to await: all entry streams of this session have
-                // completed, so nothing else holds these locks.
-                let ch = if hv {
-                    finalize_container(
-                        &s.container_stream, &s.container_hasher, &s.container_superblock_ids,
-                        &s.geom, &s.disks,
-                    ).await.map_err(|e| Status::internal(format!("Failed to finalize container: {}", e)))?
-                } else {
-                    String::new()
-                };
-                (fh, hv, ch, s.container_superblock_ids.clone())
+        // Commit the whole upload in a single DB transaction.
+        let mut raid = self.raid.lock().await;
+        let (finalized_hashes, has_virtual, container_hash, container_sb_ids) = {
+            let uploads = self.uploads.read().await;
+            let s = uploads.sessions.get(&session_id).unwrap();
+            let fh = s.finalized_hashes.clone();
+            let hv = s.entries.iter().any(|e| e.is_virtual);
+            // Flush the container's tail to disk and finalize its hash — safe
+            // to await: every entry of this session is complete, so nothing
+            // else can be appending to the container right now.
+            let ch = if hv {
+                finalize_container(
+                    &s.container_stream, &s.container_hasher, &s.container_superblock_ids,
+                    &s.geom, &s.disks,
+                ).await.map_err(|e| Status::internal(format!("Failed to finalize container: {}", e)))?
+            } else {
+                String::new()
             };
-            let stats = commit_upload(&mut raid, &entries, &finalized_hashes, all_or_nothing, &container_hash, if has_virtual { &container_sb_ids } else { &[] })
-                .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
-            let mut uploads = self.uploads.write().await;
-            uploads.release(&session_id);
-            return Ok(Response::new(pb::WriteUploadFileResult {
-                received_bytes: received,
-                complete: true,
-                committed: true,
-                files_committed: stats.files,
-                stored_bytes: stats.stored_bytes,
-            }));
-        }
-
+            (fh, hv, ch, s.container_superblock_ids.clone())
+        };
+        let stats = commit_upload(&mut raid, &entries, &finalized_hashes, all_or_nothing, &container_hash, if has_virtual { &container_sb_ids } else { &[] })
+            .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
+        let mut uploads = self.uploads.write().await;
+        uploads.release(&session_id);
         Ok(Response::new(pb::WriteUploadFileResult {
-            received_bytes: received,
+            received_bytes: total_received,
             complete: true,
-            committed: false,
-            files_committed: 0,
-            stored_bytes: 0,
+            committed: true,
+            files_committed: stats.files,
+            stored_bytes: stats.stored_bytes,
         }))
     }
 
@@ -1384,197 +1479,6 @@ impl PoolService for DaemonState {
         let mut uploads = self.uploads.write().await;
         uploads.release(&req.session_id);
         Ok(Response::new(pb::AbortUploadResponse {}))
-    }
-}
-
-impl DaemonState {
-    /// Handles one WriteUploadFile stream for a VIRTUAL entry. The entry's
-    /// bytes are appended to the session's shared container stream (in write_
-    /// order — enforced by completion order) and flushed into the container's
-    /// superblocks as they fill; the entry's own BLAKE3 hash is finalized at
-    /// the end of its slice. Commit happens when every entry completes, same
-    /// as for physical entries.
-    async fn write_virtual_entry(
-        &self,
-        mut stream: tonic::Streaming<pb::WriteUploadFileChunk>,
-        first: pb::WriteUploadFileChunk,
-        session_id: String,
-        entry_index: usize,
-        file_size: u64,
-        logical_superblock_size: u64,
-        geom: PoolGeometry,
-        disks: Vec<std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>>,
-        container_stream: std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
-        container_hasher: std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
-        container_sb_ids: Vec<u64>,
-    ) -> Result<Response<pb::WriteUploadFileResult>, Status> {
-        let mut hasher = blake3::Hasher::new();
-        let mut received: u64 = 0;
-        // Parallel block pipeline at the CONTAINER (physical file) level: each
-        // full container superblock cut from the shared buffer is one
-        // independent block, written by a blocking worker. The entry's own hash
-        // and the container stream hash stay sequential in arrival order —
-        // blake3 has no parallel-combine API.
-        let mut pipeline = BlockPipeline::new(&disks, &geom);
-
-        // Append one chunk to the shared container stream, feed it to this
-        // entry's own hasher, and submit full logical superblocks cut from the
-        // shared buffer to the parallel pipeline (container level).
-        async fn append_chunk(
-            chunk: pb::WriteUploadFileChunk,
-            entry_index: usize,
-            file_size: u64,
-            logical_superblock_size: u64,
-            container_stream: &std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
-            container_hasher: &std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
-            container_sb_ids: &[u64],
-            pipeline: &mut BlockPipeline,
-            hasher: &mut blake3::Hasher,
-            received: &mut u64,
-        ) -> Result<()> {
-            if chunk.entry_index as usize != entry_index {
-                return Err(anyhow::anyhow!("Chunk entry_index does not match stream entry"));
-            }
-            if *received + chunk.data.len() as u64 > file_size {
-                return Err(anyhow::anyhow!("Received more bytes than declared size"));
-            }
-            *received += chunk.data.len() as u64;
-            hasher.update(&chunk.data);
-
-            // Append to the shared stream and cut out full superblocks. The
-            // container mutex serializes appends across this session's virtual
-            // entry streams (which run in write_order anyway) and guards only
-            // the buffer bookkeeping — no disk IO happens while holding it.
-            let mut cs = container_stream.lock().await;
-            cs.buf.extend_from_slice(&chunk.data);
-            let mut flushed: Vec<(usize, u64, Vec<u8>)> = Vec::new();
-            while cs.buf.len() >= logical_superblock_size as usize {
-                if cs.next_sb >= container_sb_ids.len() {
-                    return Err(anyhow::anyhow!("Container stream exhausted its reserved superblocks"));
-                }
-                let sb_id = container_sb_ids[cs.next_sb];
-                let buf = cs.buf[..logical_superblock_size as usize].to_vec();
-                cs.buf.drain(..logical_superblock_size as usize);
-                flushed.push((cs.next_sb, sb_id, buf));
-                cs.next_sb += 1;
-            }
-            drop(cs);
-
-            for (slot, sb_id, buf) in flushed {
-                // The shared hasher accumulates the whole concatenated stream —
-                // its digest becomes the container's stored hash at commit.
-                let mut ch = container_hasher.lock().await;
-                ch.update(&buf);
-                drop(ch);
-                // Submit to a blocking worker (parity + subblock hashes +
-                // single-write-per-disk); the window bounds in-flight blocks.
-                pipeline.submit(slot, sb_id, buf).await?;
-            }
-            Ok(())
-        }
-
-        if let Err(e) = append_chunk(first, entry_index, file_size, logical_superblock_size, &container_stream, &container_hasher, &container_sb_ids, &mut pipeline, &mut hasher, &mut received).await {
-            // Any failure here must release the reservation so it isn't leaked.
-            let mut uploads = self.uploads.write().await;
-            uploads.release(&session_id);
-            return Err(Status::invalid_argument(e.to_string()));
-        }
-
-        loop {
-            let msg = stream.message().await;
-            match msg {
-                Ok(Some(chunk)) => {
-                    if let Err(e) = append_chunk(chunk, entry_index, file_size, logical_superblock_size, &container_stream, &container_hasher, &container_sb_ids, &mut pipeline, &mut hasher, &mut received).await {
-                        let mut uploads = self.uploads.write().await;
-                        uploads.release(&session_id);
-                        return Err(Status::invalid_argument(e.to_string()));
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    // Disconnect/cancel/transport failure: release the reservation.
-                    let mut uploads = self.uploads.write().await;
-                    uploads.release(&session_id);
-                    return Err(Status::cancelled(format!("Stream error: {}", e)));
-                }
-            }
-        }
-
-        if received != file_size {
-            let mut uploads = self.uploads.write().await;
-            uploads.release(&session_id);
-            return Err(Status::failed_precondition(format!(
-                "Upload stream ended early: received {} of {} bytes for entry {}",
-                received, file_size, entry_index
-            )));
-        }
-
-        // All in-flight container superblock writes must be on disk before
-        // this entry can be marked complete (commit may follow immediately).
-        if let Err(e) = pipeline.drain().await {
-            let mut uploads = self.uploads.write().await;
-            uploads.release(&session_id);
-            return Err(Status::internal(format!("Failed to write container superblock: {}", e)));
-        }
-
-        // Finalize the entry's own hash and mark it complete. If it is the last
-        // incomplete entry, commit the whole upload (the container's stored
-        // hash is finalized from the shared hasher at commit time).
-        let final_hash = hex::encode(hasher.finalize().as_bytes());
-        let (all_complete, all_or_nothing, entries) = {
-            let mut uploads = self.uploads.write().await;
-            let s = uploads.sessions.get_mut(&session_id).unwrap();
-            s.finalized_hashes.insert(entry_index, final_hash);
-            s.complete_entries.insert(entry_index);
-            s.active_streams.remove(&entry_index);
-            // This virtual entry completed in order, so advance the cursor to
-            // allow the next virtual entry to begin.
-            s.next_virtual_write += 1;
-            let all_complete = s.complete_entries.len() == s.entries.len();
-            (all_complete, s.all_or_nothing, s.entries.clone())
-        };
-
-        if all_complete {
-            let mut raid = self.raid.lock().await;
-            // Flush the container's tail to disk and finalize its hash (the
-            // whole concatenated stream, in write order) before committing.
-            let (finalized_hashes, has_virtual, container_hash, container_sb_ids) = {
-                let uploads = self.uploads.read().await;
-                let s = uploads.sessions.get(&session_id).unwrap();
-                let fh = s.finalized_hashes.clone();
-                let hv = s.entries.iter().any(|e| e.is_virtual);
-                // Safe to await: all entry streams of this session have
-                // completed, so nothing else holds these locks.
-                let ch = if hv {
-                    finalize_container(
-                        &s.container_stream, &s.container_hasher, &s.container_superblock_ids,
-                        &s.geom, &s.disks,
-                    ).await.map_err(|e| Status::internal(format!("Failed to finalize container: {}", e)))?
-                } else {
-                    String::new()
-                };
-                (fh, hv, ch, s.container_superblock_ids.clone())
-            };
-            let stats = commit_upload(&mut raid, &entries, &finalized_hashes, all_or_nothing, &container_hash, if has_virtual { &container_sb_ids } else { &[] })
-                .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
-            let mut uploads = self.uploads.write().await;
-            uploads.release(&session_id);
-            return Ok(Response::new(pb::WriteUploadFileResult {
-                received_bytes: received,
-                complete: true,
-                committed: true,
-                files_committed: stats.files,
-                stored_bytes: stats.stored_bytes,
-            }));
-        }
-
-        Ok(Response::new(pb::WriteUploadFileResult {
-            received_bytes: received,
-            complete: true,
-            committed: false,
-            files_committed: 0,
-            stored_bytes: 0,
-        }))
     }
 }
 

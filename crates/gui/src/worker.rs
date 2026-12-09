@@ -7,7 +7,7 @@
 //! login screen), so a failed initial connection never kills the worker — the
 //! user can pick another beacon-discovered daemon and retry.
 
-use crate::client::{self, stream_upload_file, with_session};
+use crate::client::{self, stream_upload_session, with_session};
 use crate::messages::{Command, Event};
 use daemon::pb;
 use futures_util::StreamExt; // for .chain() on the BeginUpload entry batches
@@ -244,37 +244,31 @@ pub fn spawn_worker(
                                 order.push(i);
                             }
                         }
-                        for (send_pos, &idx) in order.iter().enumerate() {
-                            let entry = &entries[idx];
-                            // Stream the file to the daemon in ONE WriteUploadFile RPC, reading
-                            // ≤1 MiB chunks from disk on demand. The server only considers an entry
-                            // complete when a single stream delivers its full declared size, so one
-                            // call per entry is required (not one call per chunk). Memory stays ~3 MiB
-                            // regardless of file size — files larger than RAM can be uploaded.
-                            // Live progress: the reader thread reports cumulative bytes per chunk;
-                            // offset by the sizes of earlier entries (in SEND order) so the UI bar
-                            // tracks the whole batch (a single large file updates continuously, not
-                            // just at the end).
-                            let entry_offset: u64 = order[..send_pos].iter().map(|&j| entries[j].file_size).sum();
-                            let resp = stream_upload_file(&mut c.pool(), &entry.source_path, session_id.clone(), idx as u32, &tok, Some(evt_tx.clone()), entry_offset).await;
-                            match resp {
-                                Ok(w) => {
-                                    evt_tx.send(Event::WriteFileOk {
-                                        received_bytes: w.received_bytes,
-                                        complete: w.complete,
-                                        committed: w.committed,
-                                        files_committed: w.files_committed,
-                                        stored_bytes: w.stored_bytes,
-                                    }).ok();
-                                    if w.committed {
-                                        // Whole upload committed; skip remaining entries.
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    evt_tx.send(Event::WriteFileErr { message: e.to_string() }).ok();
-                                    break;
-                                }
+                        // Upload the WHOLE session in ONE WriteUploadFile RPC.
+                        // The client bundles ≤1 MiB of data per message (chunks
+                        // of different files may share a message), so thousands
+                        // of small files cost as few gRPC frames as possible
+                        // instead of one RPC per file. Memory stays ~3 MiB
+                        // regardless of total size — directories larger than RAM
+                        // can be uploaded without buffering them whole. Live
+                        // progress: the reader thread reports cumulative bytes,
+                        // so the UI bar tracks the whole upload continuously.
+                        let ordered_entries: Vec<(u32, std::path::PathBuf)> = order.iter()
+                            .map(|&idx| (idx as u32, entries[idx].source_path.clone()))
+                            .collect();
+                        let resp = stream_upload_session(&mut c.pool(), session_id.clone(), ordered_entries, &tok, Some(evt_tx.clone())).await;
+                        match resp {
+                            Ok(w) => {
+                                evt_tx.send(Event::WriteFileOk {
+                                    received_bytes: w.received_bytes,
+                                    complete: w.complete,
+                                    committed: w.committed,
+                                    files_committed: w.files_committed,
+                                    stored_bytes: w.stored_bytes,
+                                }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::WriteFileErr { message: e.to_string() }).ok();
                             }
                         }
                     }

@@ -23,15 +23,32 @@ fn with_session<T>(message: T, token: &str) -> tonic::Request<T> {
     request
 }
 
-/// Wraps a single chunk into a client-streaming Request carrying the session
-/// token metadata. Used to drive the WriteUploadFile RPC (one call per file).
-fn with_session_stream<T>(message: T, token: &str) -> tonic::Request<tokio_stream::Iter<std::vec::IntoIter<T>>> {
+/// Wraps a batched-chunk message into a client-streaming Request carrying the
+/// session token metadata. Used to drive the WriteUploadFile RPC: one call
+/// per session, each message bundling ≤~1 MiB of chunks (any mix of entries).
+fn with_session_stream(message: pb::WriteUploadFileRequest, token: &str) -> tonic::Request<tokio_stream::Iter<std::vec::IntoIter<pb::WriteUploadFileRequest>>> {
     let mut map = MetadataMap::new();
     map.insert("shoddyraid-session", token.parse().unwrap());
     let stream = tokio_stream::iter(vec![message]);
     let mut request = tonic::Request::new(stream);
     *request.metadata_mut() = map;
     request
+}
+
+/// Builds a single WriteUploadFileRequest bundling the given (entry, data)
+/// pairs into ≤1 MiB messages' worth of chunks.
+fn bundle(session_id: &str, parts: &[(u32, &[u8])]) -> pb::WriteUploadFileRequest {
+    let mut chunks = Vec::new();
+    for (idx, data) in parts {
+        for piece in data.chunks(1024 * 1024) {
+            chunks.push(pb::WriteUploadFileChunk {
+                session_id: session_id.to_string(),
+                entry_index: *idx,
+                data: piece.to_vec(),
+            });
+        }
+    }
+    pb::WriteUploadFileRequest { chunks }
 }
 
 /// Builds the client-streaming BeginUpload Request: header message (dst_root +
@@ -307,9 +324,9 @@ async fn main() -> Result<()> {
     // 10. Atomic upload session protocol (all gated by the single
     // "PoolService/Upload" permission, which root's "*" grants).
     //
-    // 10a. Upload a small nested structure over BeginUpload + per-file
-    // WriteUploadFile streams. The daemon auto-commits when the last entry
-    // completes; the final WriteUploadFile result carries committed=true.
+    // 10a. Upload a small nested structure over BeginUpload + ONE WriteUploadFile
+    // call carrying both entries' data (bundled chunks). The daemon commits when
+    // the stream ends with every entry complete; that result carries committed=true.
     // BeginUpload is client-streaming: header message (dst_root +
     // all_or_nothing) first, then the entry batches.
     let begin = pool.begin_upload(begin_upload_stream(
@@ -324,29 +341,20 @@ async fn main() -> Result<()> {
     let session_id = begin.session_id;
     println!("UPLOAD: began session {} (logical_sb={})", &session_id[..8], begin.logical_superblock_size);
 
-    // Write entry 0 ("a.txt", 5 bytes "hello").
-    let r0 = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
-        session_id: session_id.clone(),
-        entry_index: 0,
-        data: b"hello".to_vec(),
-    }, &token)).await?.into_inner();
-    println!("UPLOAD: entry 0 -> received={} complete={} committed={}", r0.received_bytes, r0.complete, r0.committed);
-    assert!(r0.complete, "entry 0 must be complete");
-    assert!(!r0.committed, "entry 0 is not the last entry, must not commit yet");
-
-    // Write entry 1 ("sub/b.txt", 3 bytes "xyz"). This completes the last
-    // entry, so the daemon must auto-commit the whole upload.
-    let r1 = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
-        session_id: session_id.clone(),
-        entry_index: 1,
-        data: b"xyz".to_vec(),
-    }, &token)).await?.into_inner();
-    println!("UPLOAD: entry 1 -> received={} complete={} committed={} files={} bytes={}",
-        r1.received_bytes, r1.complete, r1.committed, r1.files_committed, r1.stored_bytes);
-    assert!(r1.complete, "entry 1 must be complete");
-    assert!(r1.committed, "last entry must trigger auto-commit");
-    assert_eq!(r1.files_committed, 2, "two files committed");
-    assert_eq!(r1.stored_bytes, 8, "8 bytes stored");
+    // Write BOTH entries in ONE WriteUploadFile call (the new protocol: one
+    // call per session; each message bundles ≤~1 MiB of chunks). The daemon
+    // commits when the stream ends with every entry complete.
+    let r = pool.write_upload_file(with_session_stream(
+        bundle(&session_id, &[(0, b"hello"), (1, b"xyz")]),
+        &token,
+    )).await?.into_inner();
+    println!("UPLOAD: session -> received={} complete={} committed={} files={} bytes={}",
+        r.received_bytes, r.complete, r.committed, r.files_committed, r.stored_bytes);
+    assert_eq!(r.received_bytes, 8, "8 bytes accepted across both entries");
+    assert!(r.complete, "both entries must be complete");
+    assert!(r.committed, "stream end with all entries complete must commit");
+    assert_eq!(r.files_committed, 2, "two files committed");
+    assert_eq!(r.stored_bytes, 8, "8 bytes stored");
 
     // Verify the committed structure is visible and reads back correctly.
     let resp = pool.list_directory(with_session(pb::ListDirectoryRequest {
@@ -409,11 +417,10 @@ async fn main() -> Result<()> {
     assert!(!begin.committed, "non-empty upload must not commit at Begin");
     let sid3 = begin.session_id;
     // Complete it so the pool is left consistent.
-    let r = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
-        session_id: sid3.clone(),
-        entry_index: 0,
-        data: b"data".to_vec(),
-    }, &token)).await?.into_inner();
+    let r = pool.write_upload_file(with_session_stream(
+        bundle(&sid3, &[(0, b"data")]),
+        &token,
+    )).await?.into_inner();
     assert!(r.committed, "single-entry upload must commit on completion");
     println!("UPLOAD: up2/c.txt committed after abort+retry");
 
@@ -437,11 +444,10 @@ async fn main() -> Result<()> {
         &token,
     )).await?.into_inner();
     let sid4 = begin.session_id;
-    let err = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
-        session_id: sid4.clone(),
-        entry_index: 0,
-        data: b"short".to_vec(), // only 5 of 10 bytes
-    }, &token)).await.unwrap_err();
+    let err = pool.write_upload_file(with_session_stream(
+        bundle(&sid4, &[(0, b"short")]), // only 5 of the declared 10 bytes
+        &token,
+    )).await.unwrap_err();
     println!("UPLOAD: early end -> code={:?} message={:?}", err.code(), err.message());
     assert_eq!(err.code(), tonic::Code::FailedPrecondition, "early end must fail");
     // Reservation released: retry succeeds.
@@ -451,11 +457,10 @@ async fn main() -> Result<()> {
         &token,
     )).await?.into_inner();
     let sid5 = begin.session_id;
-    let r = pool.write_upload_file(with_session_stream(pb::WriteUploadFileChunk {
-        session_id: sid5.clone(),
-        entry_index: 0,
-        data: b"0123456789".to_vec(),
-    }, &token)).await?.into_inner();
+    let r = pool.write_upload_file(with_session_stream(
+        bundle(&sid5, &[(0, b"0123456789")]),
+        &token,
+    )).await?.into_inner();
     assert!(r.committed, "retry must commit");
     println!("UPLOAD: up4/d.txt committed after early-end retry");
 

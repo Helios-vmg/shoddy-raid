@@ -9,8 +9,9 @@
 //!   - Login / logout (session token kept in memory, attached to every call)
 //!   - Pool details (Info)
 //!   - Browser with breadcrumb + file download (ReadFile stream)
-//!   - Upload a file or directory (BeginUpload -> per-file WriteUploadFile ->
-//!     auto-commit; Cancel -> AbortUpload). Also supports OS drag-and-drop of
+//!   - Upload a file or directory (BeginUpload -> ONE batched WriteUploadFile
+//!     call carrying all entries' data in ~1 MiB messages -> commit at stream
+//!     end; Cancel -> AbortUpload). Also supports OS drag-and-drop of
 //!     multiple files/directories into the browser window: a confirmation
 //!     dialog offers all-or-nothing or cancel before one atomic upload.
 //!   - Delete a file (DeleteFile)

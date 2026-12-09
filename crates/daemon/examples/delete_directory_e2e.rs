@@ -55,18 +55,19 @@ async fn upload_one(
     let begin = pool.begin_upload(request).await?;
     let session_id = begin.into_inner().session_id;
 
-    const CHUNK: usize = 1024 * 1024;
-    let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteUploadFileChunk>(2);
+    // Bundle the file's data into one WriteUploadFileRequest (≤1 MiB chunks)
+    // and send it in ONE RPC — the daemon commits when the stream ends.
+    let mut chunks = Vec::new();
+    for piece in data.chunks(1024 * 1024) {
+        chunks.push(pb::WriteUploadFileChunk {
+            session_id: session_id.clone(),
+            entry_index: 0,
+            data: piece.to_vec(),
+        });
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteUploadFileRequest>(2);
     std::thread::spawn(move || {
-        for piece in data.chunks(CHUNK) {
-            if tx.blocking_send(pb::WriteUploadFileChunk {
-                session_id: session_id.clone(),
-                entry_index: 0,
-                data: piece.to_vec(),
-            }).is_err() {
-                break;
-            }
-        }
+        let _ = tx.blocking_send(pb::WriteUploadFileRequest { chunks });
     });
 
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);

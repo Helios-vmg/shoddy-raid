@@ -62,15 +62,18 @@ service PoolService {
   // default 4 MiB message limit (a unary request carrying all entries would).
   rpc BeginUpload (stream BeginUploadRequest) returns (BeginUploadResponse);
 
-  // Uploads one file of an active session. Client-streaming: sends that
-  // entry's bytes in order, max 1 MiB per message. When the entry reaches its
-  // declared size it is complete; when the LAST incomplete entry completes,
-  // the daemon commits the whole upload automatically in a single DB
-  // transaction (that call's result carries committed=true). A stream that
+  // Uploads the data of an active session's entries. Client-streaming: each
+  // message carries a batch of chunks (any mix of entries — every chunk names
+  // its entry via entry_index), so thousands of small files ride in as few or
+  // as many messages as the client chooses (~1 MiB of data per message keeps
+  // framing overhead low without hitting the server's decode limit). Bytes
+  // must arrive in order within each entry. When the stream ends with every
+  // entry at its declared size, the daemon commits the whole upload in a
+  // single DB transaction (the result carries committed=true). A stream that
   // ends early or errors marks the session failed and releases the
   // reservation. A stalled stream holds its reservation indefinitely until
   // AbortUpload or daemon termination.
-  rpc WriteUploadFile (stream WriteUploadFileChunk) returns (WriteUploadFileResult);
+  rpc WriteUploadFile (stream WriteUploadFileRequest) returns (WriteUploadFileResult);
 
   // Aborts an active upload session: releases its reserved superblocks and
   // paths so others can allocate them. Idempotent for unknown/expired
@@ -303,19 +306,33 @@ message BeginUploadResponse {
 }
 
 message WriteUploadFileChunk {
-  // The session this chunk belongs to.
+  // The session this chunk belongs to (redundant within one stream — kept so
+  // each chunk is self-describing).
   string session_id = 1;
   // Index into BeginUploadRequest.entries identifying the file these bytes
-  // belong to. Bytes must be sent in order within an entry.
+  // belong to. Bytes must be sent in order within an entry, but chunks of
+  // different entries may be interleaved freely (virtual entries excepted —
+  // see write_order).
   uint32 entry_index = 2;
   // Up to 1 MiB of file data, appended in order to that entry's stream.
   bytes data = 3;
 }
 
+message WriteUploadFileRequest {
+  // A batch of chunks for one WriteUploadFile stream. Chunks may belong to
+  // different entries (each names its own entry_index), so a single message
+  // can carry the tail of one file and the head of another — this is what
+  // lets thousands of small files upload in as few messages as the client
+  // chooses instead of one RPC per file. Keep each message to ~1 MiB of data
+  // (the server's max decoded message size must exceed it).
+  repeated WriteUploadFileChunk chunks = 1;
+}
+
 message WriteUploadFileResult {
-  // Cumulative bytes accepted for this entry so far.
+  // Total bytes accepted across all entries in this stream.
   uint64 received_bytes = 1;
-  // True when the entry reached its declared size (complete).
+  // True when every entry of the session reached its declared size (the
+  // upload is complete).
   bool complete = 2;
   // True only on the call that completed the LAST incomplete entry: the
   // daemon committed the whole upload in a single transaction at that point.

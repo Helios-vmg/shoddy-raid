@@ -68,10 +68,11 @@ pub fn with_session<T>(message: T, token: &str) -> tonic::Request<T> {
 }
 
 /// Builds a client-streaming Request for the WriteUploadFile RPC that yields
-/// chunks from `rx` one at a time. All of an entry's chunks are streamed in ONE
-/// call so the server sees the full file in a single stream (its "received ==
-/// declared size" check only passes then).
-pub fn upload_stream(rx: tokio::sync::mpsc::Receiver<daemon::pb::WriteUploadFileChunk>, token: &str) -> tonic::Request<tokio_stream::wrappers::ReceiverStream<daemon::pb::WriteUploadFileChunk>> {
+/// batched chunk messages from `rx`. The whole session's data rides in ONE
+/// call: each message bundles up to ~1 MiB of chunks (any mix of entries), so
+/// thousands of small files cost as few gRPC frames as the client chooses
+/// instead of one RPC per file.
+pub fn upload_stream(rx: tokio::sync::mpsc::Receiver<daemon::pb::WriteUploadFileRequest>, token: &str) -> tonic::Request<tokio_stream::wrappers::ReceiverStream<daemon::pb::WriteUploadFileRequest>> {
     let mut map = MetadataMap::new();
     map.insert("shoddyraid-session", token.parse().unwrap());
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -80,55 +81,78 @@ pub fn upload_stream(rx: tokio::sync::mpsc::Receiver<daemon::pb::WriteUploadFile
     request
 }
 
-/// Streams `path` to the daemon as ONE WriteUploadFile RPC, reading ≤1 MiB
-/// chunks from disk on demand. A background thread feeds a bounded channel (2
-/// in flight), so client memory stays ~3 MiB regardless of file size — files
-/// larger than RAM can be uploaded without buffering them whole.
+/// Uploads an entire session in ONE WriteUploadFile RPC. A background thread
+/// reads each entry's file from disk (in the given send order — virtual
+/// entries first, per the daemon's write_order) and bundles ≤1 MiB of data
+/// into one `WriteUploadFileRequest` message; chunks of different files may
+/// share a message, so small files no longer pay one RPC each. The bounded
+/// channel (2 messages in flight) keeps client memory ~3 MiB regardless of
+/// total size — directories larger than RAM can be uploaded without buffering
+/// them whole.
 ///
 /// Live progress: `progress_tx` receives an `Event::UploadProgress` per chunk
-/// with the cumulative bytes sent for this entry (offset by
-/// `entry_offset_bytes`, the sizes of earlier entries in the batch), so a
-/// single large file advances the UI bar continuously instead of only when
-/// its stream completes.
-pub async fn stream_upload_file(
+/// with the cumulative bytes sent across the batch, so the UI bar tracks the
+/// whole upload continuously instead of only when it completes.
+pub async fn stream_upload_session(
     pool: &mut daemon::pb::pool_service_client::PoolServiceClient<Channel>,
-    path: &std::path::Path,
     session_id: String,
-    entry_index: u32,
+    entries: Vec<(u32, std::path::PathBuf)>,
     token: &str,
     progress_tx: Option<std::sync::mpsc::Sender<crate::messages::Event>>,
-    entry_offset_bytes: u64,
 ) -> Result<daemon::pb::WriteUploadFileResult> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| anyhow::anyhow!("Failed to open {}: {}", path.display(), e))?;
-
-    // Bounded channel: the reader blocks when 2 chunks are queued, so we never
-    // hold more than ~3 MiB in memory no matter how large the file is.
-    let (tx, rx) = tokio::sync::mpsc::channel::<daemon::pb::WriteUploadFileChunk>(2);
+    let (tx, rx) = tokio::sync::mpsc::channel::<daemon::pb::WriteUploadFileRequest>(2);
     std::thread::spawn(move || {
         use std::io::Read;
-        let mut reader = std::io::BufReader::new(file);
-        let mut sent: u64 = 0;
-        loop {
-            let mut buf = vec![0u8; 1024 * 1024];
-            match reader.read(&mut buf) {
-                Ok(0) => break, // EOF
-                Ok(n) => {
-                    buf.truncate(n);
-                    if tx.blocking_send(daemon::pb::WriteUploadFileChunk {
-                        session_id: session_id.clone(),
-                        entry_index,
-                        data: buf,
-                    }).is_err() {
-                        break; // consumer dropped (RPC ended/failed); stop reading
-                    }
-                    sent += n as u64;
-                    if let Some(tx) = &progress_tx {
-                        tx.send(crate::messages::Event::UploadProgress { bytes_sent: entry_offset_bytes + sent }).ok();
-                    }
+        const BATCH_BYTES: usize = 1024 * 1024; // ~1 MiB of data per message
+        let mut sent_total: u64 = 0;
+        let mut batch: Vec<daemon::pb::WriteUploadFileChunk> = Vec::new();
+        let mut batch_bytes: usize = 0;
+
+        for (entry_index, path) in entries {
+            let file = match std::fs::File::open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("Failed to open {}: {}", path.display(), e);
+                    return; // end the stream early (server releases the reservation)
                 }
-                Err(_) => break, // read error: end the stream early (server releases)
+            };
+            let mut reader = std::io::BufReader::new(file);
+            loop {
+                let mut buf = vec![0u8; 1024 * 1024];
+                match reader.read(&mut buf) {
+                    Ok(0) => break, // EOF for this file
+                    Ok(n) => {
+                        buf.truncate(n);
+                        // If adding this chunk would exceed the batch limit and
+                        // we already have data queued, flush first. This keeps
+                        // each message ≤ ~1 MiB while bundling many small files
+                        // into a single gRPC frame.
+                        if !batch.is_empty() && batch_bytes + n > BATCH_BYTES {
+                            if tx.blocking_send(daemon::pb::WriteUploadFileRequest {
+                                chunks: std::mem::take(&mut batch),
+                            }).is_err() {
+                                return; // consumer dropped (RPC ended/failed)
+                            }
+                            batch_bytes = 0;
+                        }
+                        batch.push(daemon::pb::WriteUploadFileChunk {
+                            session_id: session_id.clone(),
+                            entry_index,
+                            data: buf,
+                        });
+                        batch_bytes += n;
+                        sent_total += n as u64;
+                        if let Some(tx) = &progress_tx {
+                            tx.send(crate::messages::Event::UploadProgress { bytes_sent: sent_total }).ok();
+                        }
+                    }
+                    Err(_) => return, // read error: end the stream early (server releases)
+                }
             }
+        }
+        // Flush any remaining chunks.
+        if !batch.is_empty() {
+            let _ = tx.blocking_send(daemon::pb::WriteUploadFileRequest { chunks: batch });
         }
     });
 
