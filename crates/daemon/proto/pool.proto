@@ -27,6 +27,13 @@ service PoolService {
   // Delete a file from the pool.
   rpc DeleteFile (DeleteFileRequest) returns (DeleteFileResponse);
 
+  // Recursively delete a directory and everything it contains from the pool.
+  // Files are removed (freeing their physical records and superblocks when no
+  // longer referenced) and subdirectories are deleted depth-first, all within
+  // a single atomic transaction. Idempotent for absent paths; errors if the
+  // path exists as a file rather than a directory.
+  rpc DeleteDirectory (DeleteDirectoryRequest) returns (DeleteDirectoryResponse);
+
   // Scrub the pool and verify data integrity.
   rpc Scrub (ScrubRequest) returns (ScrubResult);
 
@@ -182,6 +189,16 @@ message DeleteFileRequest {
 }
 
 message DeleteFileResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+message DeleteDirectoryRequest {
+  // Path components where the directory is stored in the pool filesystem
+  // (e.g. ["docs", "notes"] deletes dir docs/notes and everything inside it).
+  repeated string path_components = 1;
+}
+
+message DeleteDirectoryResponse {
   // Empty — success is indicated by absence of error.
 }
 

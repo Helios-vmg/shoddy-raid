@@ -231,6 +231,26 @@ impl LibSRaid {
         file_ops::create_directory(&mut self.conn, &path_components)
     }
 
+    /// Recursively deletes a directory and everything it contains from the pool.
+    /// Files are removed (freeing their physical records and superblocks when no
+    /// longer referenced) and subdirectories are deleted depth-first, all within
+    /// a single atomic transaction. Returns `Ok(())` if the path does not exist;
+    /// errors if the path exists as a file rather than a directory.
+    pub fn delete_directory(&mut self, destination: &Path) -> Result<()> {
+        let path_components: Vec<&str> = destination
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+
+        if path_components.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Cannot delete the pool root directory"
+            ));
+        }
+
+        file_ops::delete_directory(&mut self.conn, &path_components)
+    }
+
     /// Returns the whole-file BLAKE3 hash recorded in the database for a file
     /// (i.e., its pre-store hash).
     pub fn stored_file_hash(&mut self, destination: &Path) -> Result<String> {

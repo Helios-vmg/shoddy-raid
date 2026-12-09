@@ -253,6 +253,13 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
         return;
     }
 
+    // Recursive directory-delete confirmation: while a path is staged, show
+    // only this panel (destructive — removes the whole subtree).
+    if app.pending_delete_dir.is_some() {
+        draw_delete_dir_dialog(ui, app);
+        return;
+    }
+
     // Pool details (shown while the toggle is on and Info has been fetched).
     if app.show_pool_details {
         match app.info.clone() {
@@ -434,6 +441,13 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
                     path.push(entry.name.clone());
                     app.send(Command::ListDir { path });
                 }
+                // Recursive delete is destructive (removes the whole subtree),
+                // so stage it for confirmation instead of sending immediately.
+                if ui.button("Delete dir").clicked() {
+                    let mut path = app.current_path.clone();
+                    path.push(entry.name.clone());
+                    app.pending_delete_dir = Some(path);
+                }
             } else {
                 ui.label("📄");
                 ui.label(format!(
@@ -602,6 +616,33 @@ fn draw_pending_drop_dialog(ui: &mut egui::Ui, app: &mut App) {
         if ui.button("Cancel").clicked() {
             app.pending_drop = None;
             app.status = "Upload cancelled".to_string();
+        }
+    });
+}
+
+/// The recursive directory-delete confirmation panel (browser view). Shows the
+/// target path and a warning that everything inside it will be removed; only on
+/// Delete is Command::DeleteDirectory sent, Cancel discards the staged path.
+fn draw_delete_dir_dialog(ui: &mut egui::Ui, app: &mut App) {
+    let Some(path) = app.pending_delete_dir.as_ref() else { return };
+    let display = if path.is_empty() { "/".to_string() } else { format!("/{}/", path.join("/")) };
+
+    ui.add_space(10.0);
+    ui.group(|ui| {
+        ui.heading(format!("Delete directory {}", display));
+        ui.label(
+            "This recursively deletes the directory and everything inside it \
+             (all files free their superblocks). This cannot be undone.",
+        );
+    });
+    ui.horizontal(|ui| {
+        if ui.button("Delete").clicked() {
+            let Some(path) = app.pending_delete_dir.take() else { return };
+            app.send(Command::DeleteDirectory { path });
+        }
+        if ui.button("Cancel").clicked() {
+            app.pending_delete_dir = None;
+            app.status = "Delete cancelled".to_string();
         }
     });
 }

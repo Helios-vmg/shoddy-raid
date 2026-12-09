@@ -575,6 +575,30 @@ impl PoolService for DaemonState {
         Ok(Response::new(pb::DeleteFileResponse {}))
     }
 
+    async fn delete_directory(
+        &self,
+        request: Request<pb::DeleteDirectoryRequest>,
+    ) -> Result<Response<pb::DeleteDirectoryResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/DeleteDirectory").await?;
+        let req = request.into_inner();
+        if req.path_components.is_empty() {
+            return Err(Status::invalid_argument(
+                "path_components must not be empty",
+            ));
+        }
+
+        let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
+
+        // The whole recursive delete runs in a single transaction inside the
+        // LibSRaid method, so it is atomic: either every entry under the
+        // directory is removed or none of them are.
+        let mut raid = self.raid.lock().await;
+        match raid.delete_directory(&path_from_components(&path_components)) {
+            Ok(()) => Ok(Response::new(pb::DeleteDirectoryResponse {})),
+            Err(e) => Err(Status::internal(format!("Failed to delete directory in pool: {}", e))),
+        }
+    }
+
     async fn scrub(
         &self,
         request: Request<pb::ScrubRequest>,

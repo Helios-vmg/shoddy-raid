@@ -273,3 +273,45 @@ pub fn create_directory(conn: &mut Connection, dst_path: &[&str]) -> Result<bool
     tx.commit()?;
     Ok(result)
 }
+
+/// Recursively deletes a directory and everything it contains from the pool.
+/// Files are removed (freeing their physical records and superblocks when no
+/// longer referenced) and subdirectories are deleted depth-first. The whole
+/// operation runs in a single transaction, so it is atomic: either every entry
+/// under the directory is removed or none of them are.
+///
+/// Returns `Ok(())` if the path does not exist (nothing to delete), matching
+/// the idempotent behavior of [`delete_file`]. Errors if the path exists as a
+/// file rather than a directory, or if the path is empty (the pool root cannot
+/// be deleted).
+pub fn delete_directory(conn: &mut Connection, dst_path: &[&str]) -> Result<()> {
+    if dst_path.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Cannot delete the pool root directory"
+        ));
+    }
+
+    let tx = conn.transaction()?;
+
+    match db::get_directory_id_with_tx(&tx, dst_path)? {
+        Some(dir_id) => {
+            db::delete_directory_with_tx(&tx, dir_id)?;
+            tx.commit()?;
+            Ok(())
+        }
+        None => {
+            // Not a directory. If it exists as a file that is an error; if it
+            // is absent entirely there is nothing to delete.
+            let is_file = db::file_exists_with_tx(&tx, dst_path)?;
+            drop(tx);
+            if is_file {
+                Err(anyhow::anyhow!(
+                    "'{}' is not a directory",
+                    utils::join_path(dst_path).display()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}

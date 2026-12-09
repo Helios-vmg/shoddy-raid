@@ -193,6 +193,7 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "AuthService/SetUserPermissions",
     "PoolService/AddFile",
     "PoolService/CreateDirectory",
+    "PoolService/DeleteDirectory",
     "PoolService/DeleteFile",
     "PoolService/FileMetadata",
     "PoolService/Info",

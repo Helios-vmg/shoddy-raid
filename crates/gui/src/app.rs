@@ -55,6 +55,10 @@ pub struct App {
     pub upload: UploadState,
     /// Dropped files/directories awaiting confirmation (browser view only).
     pub pending_drop: Option<PendingDrop>,
+    /// Directory path staged for recursive deletion, awaiting user
+    /// confirmation in the browser view. Nothing is sent to the daemon until
+    /// the user clicks Delete.
+    pub pending_delete_dir: Option<Vec<String>>,
     // Scrub
     pub scrub_result: Option<String>,
     // Admin
@@ -167,6 +171,7 @@ impl App {
             new_folder_name: String::new(),
             upload: UploadState::idle(),
             pending_drop: None,
+            pending_delete_dir: None,
             scrub_result: None,
             users: Vec::new(),
             groups: Vec::new(),
@@ -351,6 +356,11 @@ impl App {
                     self.send(Command::ListDir { path: self.current_path.clone() });
                 }
                 Event::DeleteFileErr { message } => self.status = format!("Delete error: {}", message),
+                Event::DeleteDirectoryOk { path } => {
+                    self.status = format!("Deleted directory {} and its contents", path.join("/"));
+                    self.send(Command::ListDir { path: self.current_path.clone() });
+                }
+                Event::DeleteDirectoryErr { message } => self.status = format!("Delete directory error: {}", message),
                 Event::ScrubOk { result } => {
                     self.scrub_result = Some(format!(
                         "Repaired files: {}\nRepaired blocks: {}\nDamaged: {}\nBytes read: {}\nElapsed: {:.3}s",

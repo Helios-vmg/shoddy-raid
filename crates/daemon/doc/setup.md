@@ -154,6 +154,7 @@ The protocol is defined in `crates/daemon/proto/pool.proto` and
 | `AddFile`         | unary             | Adds a local file to the pool. Returns whether it replaced an existing file. |
 | `CreateDirectory` | unary             | Creates an empty directory in the pool filesystem. Idempotent for existing directories — returns `created=false`; errors with `ALREADY_EXISTS` if the path exists as a file. |
 | `DeleteFile`      | unary             | Deletes a file from the pool (DB record removal, superblock reset).         |
+| `DeleteDirectory` | unary             | Recursively deletes a directory and everything it contains (files free their physical records and superblocks when no longer referenced; subdirectories are removed depth-first), all in one atomic transaction. Idempotent for absent paths — returns success; errors if the path exists as a file rather than a directory. |
 | `Scrub`           | unary             | Whole-pool integrity check and repair. Supports `dry_run`.                  |
 | `SelectiveScrub`  | unary             | Integrity check on a selection of files. **Not implemented yet** — returns `UNIMPLEMENTED` ("not implemented"). |
 | `FileMetadata`    | unary             | Stored whole-file hash, superblock IDs, and file size for a path.           |

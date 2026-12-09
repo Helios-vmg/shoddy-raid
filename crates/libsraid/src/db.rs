@@ -424,3 +424,53 @@ pub fn delete_file(tx: &Transaction, path_components: &[&str]) -> Result<()> {
 
     delete_file_with_tx(tx, file_id)
 }
+
+/// Resolves a path to its directory row ID. Returns `Ok(None)` if the path does
+/// not exist or exists as a file rather than a directory. An empty path resolves
+/// to the pool root.
+pub fn get_directory_id_with_tx(
+    tx: &Transaction,
+    dst_path: &[&str],
+) -> Result<Option<i64>> {
+    let root_id: i64 = tx.query_row("SELECT root FROM fs_root", [], |row| row.get(0))?;
+
+    let mut current_id = root_id;
+    for component in dst_path.iter() {
+        match tx.query_row(
+            "SELECT id, is_dir FROM fs WHERE parent = ?1 AND name = ?2",
+            (current_id, *component),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ) {
+            Ok((id, 1)) => current_id = id,
+            _ => return Ok(None), // absent or a file: not a directory path
+        }
+    }
+
+    Ok(Some(current_id))
+}
+
+/// Recursively deletes the directory identified by `dir_id` and everything it
+/// contains. Files are removed via [`delete_file_with_tx`] (which also frees
+/// their physical file record and superblocks when no longer referenced);
+/// subdirectories are processed depth-first so children are always deleted
+/// before their parent, after which the directory's own row is removed.
+pub fn delete_directory_with_tx(tx: &Transaction, dir_id: i64) -> Result<()> {
+    let children: Vec<(i64, i64)> = {
+        let mut stmt = tx.prepare("SELECT id, is_dir FROM fs WHERE parent = ?1")?;
+        stmt.query_map((dir_id,), |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    for (child_id, is_dir) in children {
+        if is_dir != 0 {
+            delete_directory_with_tx(tx, child_id)?;
+        } else {
+            delete_file_with_tx(tx, child_id)?;
+        }
+    }
+
+    // The directory is now empty; remove its own row.
+    tx.execute("DELETE FROM fs WHERE id = ?1", (dir_id,))?;
+
+    Ok(())
+}

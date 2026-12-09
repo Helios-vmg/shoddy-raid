@@ -70,7 +70,7 @@ async fn main() -> Result<()> {
     let resp = auth.list_permissions(with_session(pb::ListPermissionsRequest {}, &token)).await?;
     let perms = resp.into_inner().permissions;
     assert_eq!(perms.first(), Some(&"*".to_string()), "wildcard must be listed first");
-    assert_eq!(perms.len(), 26, "expected wildcard + 25 grantable RPC names");
+    assert_eq!(perms.len(), 27, "expected wildcard + 26 grantable RPC names");
     assert!(!perms.iter().any(|p| p == "AuthService/ChangeOwnPassword"),
         "ungated ChangeOwnPassword must not be a grantable permission");
     assert!(perms.iter().any(|p| p == "AuthService/ChangePassword"),

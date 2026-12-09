@@ -48,6 +48,8 @@ pub enum Command {
     /// daemon creates any missing intermediate directories too).
     CreateDirectory { path: Vec<String> },
     DeleteFile { path: Vec<String> },
+    /// Recursively deletes a directory and everything it contains from the pool.
+    DeleteDirectory { path: Vec<String> },
     Scrub { dry_run: bool },
     ListUsers,
     ListGroups,
@@ -102,6 +104,8 @@ pub enum Event {
     CreateDirectoryErr { message: String },
     DeleteFileOk { path: Vec<String> },
     DeleteFileErr { message: String },
+    DeleteDirectoryOk { path: Vec<String> },
+    DeleteDirectoryErr { message: String },
     ScrubOk { result: pb::ScrubResult },
     ScrubErr { message: String },
     ListUsersOk { users: Vec<pb::UserEntry> },
