@@ -429,56 +429,122 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
     // Entries table, scrollable on its own: the breadcrumb and controls above
     // stay fixed while a long listing overflows the window. Clone the list
     // first: send() needs &mut app, which conflicts with an iterator holding
-    // a borrow of entries.
+    // a borrow of entries. A TableBuilder gives properly aligned columns
+    // (impossible with per-row horizontals); borders are draggable to resize.
     let entries = app.entries.clone();
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for entry in &entries {
-                ui.horizontal(|ui| {
-                    if entry.is_dir {
-                        ui.label("📁");
-                        let name = entry.name.clone();
-                        if ui.button(name).clicked() {
-                            let mut path = app.current_path.clone();
-                            path.push(entry.name.clone());
-                            app.send(Command::ListDir { path });
-                        }
-                        // Recursive delete is destructive (removes the whole subtree),
-                        // so stage it for confirmation instead of sending immediately.
-                        if ui.button("Delete dir").clicked() {
-                            let mut path = app.current_path.clone();
-                            path.push(entry.name.clone());
-                            app.pending_delete_dir = Some(path);
-                        }
-                    } else {
-                        ui.label("📄");
-                        ui.label(format!(
-                            "{}  ({} bytes, hash={}, aon={}, sbs={})",
-                            entry.name,
-                            entry.file_size,
-                            short_hash(&entry.stored_hash),
-                            entry.all_or_nothing,
-                            entry.superblock_count,
-                        ));
-                        if ui.button("Download").clicked() {
-                            let mut path = app.current_path.clone();
-                            path.push(entry.name.clone());
-                            let save_to = rfd::FileDialog::new()
-                                .set_file_name(&entry.name)
-                                .save_file();
-                            if let Some(save_to) = save_to {
-                                app.send(Command::Download { path, save_to });
+            egui_extras::TableBuilder::new(ui)
+                .striped(true)
+                // No table-level resizable(): with it on, a non-last remainder
+                // column gets its width stored after the first frame and stops
+                // tracking the window. Without it, Name (remainder) is
+                // recomputed every frame as "available minus all other columns",
+                // which is exactly what we want. Trade-off: no drag-to-resize.
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(egui_extras::Column::remainder())      // Name: takes all leftover width
+                .column(egui_extras::Column::auto())           // Size
+                .column(egui_extras::Column::auto())           // Hash
+                .column(egui_extras::Column::auto())           // AON
+                .column(egui_extras::Column::auto())           // SBs
+                .column(egui_extras::Column::auto())           // Actions
+                .header(28.0, |mut header| {
+                    header.col(|ui| {
+                        ui.strong("Name");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Size");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Hash");
+                    });
+                    header.col(|ui| {
+                        ui.strong("AON");
+                    });
+                    header.col(|ui| {
+                        ui.strong("SBs");
+                    });
+                    // Actions column has no header text.
+                    header.col(|_ui| {});
+                })
+                .body(|mut body| {
+                    for entry in &entries {
+                        body.row(28.0, |mut row| {
+                            // Name cell: icon + name; directory names are clickable.
+                            row.col(|ui| {
+                                if entry.is_dir {
+                                    ui.label("📁");
+                                    let name = entry.name.clone();
+                                    if ui.button(name).clicked() {
+                                        let mut path = app.current_path.clone();
+                                        path.push(entry.name.clone());
+                                        app.send(Command::ListDir { path });
+                                    }
+                                } else {
+                                    ui.label("📄");
+                                    ui.label(entry.name.clone());
+                                }
+                            });
+                            // Size / hash / flags are file-only; directories show a dash.
+                            if entry.is_dir {
+                                row.col(|ui| {
+                                    ui.label("—");
+                                });
+                                row.col(|ui| {
+                                    ui.label("—");
+                                });
+                                row.col(|ui| {
+                                    ui.label("—");
+                                });
+                                row.col(|ui| {
+                                    ui.label("—");
+                                });
+                            } else {
+                                row.col(|ui| {
+                                    ui.label(fmt_bytes(entry.file_size));
+                                });
+                                row.col(|ui| {
+                                    ui.label(short_hash(&entry.stored_hash));
+                                });
+                                row.col(|ui| {
+                                    ui.label(entry.all_or_nothing.to_string());
+                                });
+                                row.col(|ui| {
+                                    ui.label(entry.superblock_count.to_string());
+                                });
                             }
-                        }
-                        if ui.button("Delete").clicked() {
-                            let mut path = app.current_path.clone();
-                            path.push(entry.name.clone());
-                            app.send(Command::DeleteFile { path });
-                        }
+                            // Actions cell.
+                            row.col(|ui| {
+                                if entry.is_dir {
+                                    // Recursive delete is destructive (removes the whole subtree),
+                                    // so stage it for confirmation instead of sending immediately.
+                                    if ui.button("Delete dir").clicked() {
+                                        let mut path = app.current_path.clone();
+                                        path.push(entry.name.clone());
+                                        app.pending_delete_dir = Some(path);
+                                    }
+                                } else {
+                                    if ui.button("Download").clicked() {
+                                        let mut path = app.current_path.clone();
+                                        path.push(entry.name.clone());
+                                        let save_to = rfd::FileDialog::new()
+                                            .set_file_name(&entry.name)
+                                            .save_file();
+                                        if let Some(save_to) = save_to {
+                                            app.send(Command::Download { path, save_to });
+                                        }
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        let mut path = app.current_path.clone();
+                                        path.push(entry.name.clone());
+                                        app.send(Command::DeleteFile { path });
+                                    }
+                                }
+                            });
+                        });
                     }
                 });
-            }
         });
 }
 
