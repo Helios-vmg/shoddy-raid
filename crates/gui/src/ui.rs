@@ -253,10 +253,15 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
         return;
     }
 
-    // Recursive directory-delete confirmation: while a path is staged, show
-    // only this panel (destructive — removes the whole subtree).
+    // Delete confirmation (file or directory): while a path is staged, show
+    // only this panel. Directory deletes are recursive and destructive —
+    // they remove the whole subtree.
     if app.pending_delete_dir.is_some() {
-        draw_delete_dir_dialog(ui, app);
+        draw_delete_dialog(ui, app, true);
+        return;
+    }
+    if app.pending_delete_file.is_some() {
+        draw_delete_dialog(ui, app, false);
         return;
     }
 
@@ -538,10 +543,12 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
                                             app.send(Command::Download { path, save_to });
                                         }
                                     }
+                                    // Deletion is destructive, so stage it for
+                                    // confirmation instead of sending immediately.
                                     if ui.button("Delete").clicked() {
                                         let mut path = app.current_path.clone();
                                         path.push(entry.name.clone());
-                                        app.send(Command::DeleteFile { path });
+                                        app.pending_delete_file = Some(path);
                                     }
                                 }
                             });
@@ -693,28 +700,50 @@ fn draw_pending_drop_dialog(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-/// The recursive directory-delete confirmation panel (browser view). Shows the
-/// target path and a warning that everything inside it will be removed; only on
-/// Delete is Command::DeleteDirectory sent, Cancel discards the staged path.
-fn draw_delete_dir_dialog(ui: &mut egui::Ui, app: &mut App) {
-    let Some(path) = app.pending_delete_dir.as_ref() else { return };
-    let display = if path.is_empty() { "/".to_string() } else { format!("/{}/", path.join("/")) };
+/// The delete confirmation panel (browser view), shared by file and directory
+/// deletes (`is_dir` selects which). Shows the target path and a warning that
+/// it cannot be undone; only on Delete is Command::DeleteFile or
+/// Command::DeleteDirectory sent, Cancel discards the staged path.
+fn draw_delete_dialog(ui: &mut egui::Ui, app: &mut App, is_dir: bool) {
+    let staged: Option<&Vec<String>> = if is_dir {
+        app.pending_delete_dir.as_ref()
+    } else {
+        app.pending_delete_file.as_ref()
+    };
+    let Some(path) = staged else { return };
+    // Trailing slash only for directories (a file is not a container).
+    let display = if path.is_empty() { "/".to_string() } else { format!("/{}{}", path.join("/"), if is_dir { "/" } else { "" }) };
 
     ui.add_space(10.0);
     ui.group(|ui| {
-        ui.heading(format!("Delete directory {}", display));
-        ui.label(
-            "This recursively deletes the directory and everything inside it \
-             (all files free their superblocks). This cannot be undone.",
-        );
+        if is_dir {
+            ui.heading(format!("Delete directory {}", display));
+            ui.label(
+                "This recursively deletes the directory and everything inside it \
+                 (all files free their superblocks). This cannot be undone.",
+            );
+        } else {
+            ui.heading(format!("Delete file {}", display));
+            ui.label("This deletes the file and frees its superblocks. This cannot be undone.");
+        }
     });
     ui.horizontal(|ui| {
         if ui.button("Delete").clicked() {
-            let Some(path) = app.pending_delete_dir.take() else { return };
-            app.send(Command::DeleteDirectory { path });
+            let staged = if is_dir { app.pending_delete_dir.take() } else { app.pending_delete_file.take() };
+            if let Some(path) = staged {
+                if is_dir {
+                    app.send(Command::DeleteDirectory { path });
+                } else {
+                    app.send(Command::DeleteFile { path });
+                }
+            }
         }
         if ui.button("Cancel").clicked() {
-            app.pending_delete_dir = None;
+            if is_dir {
+                app.pending_delete_dir = None;
+            } else {
+                app.pending_delete_file = None;
+            }
             app.status = "Delete cancelled".to_string();
         }
     });

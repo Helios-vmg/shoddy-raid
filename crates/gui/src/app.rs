@@ -59,6 +59,10 @@ pub struct App {
     /// confirmation in the browser view. Nothing is sent to the daemon until
     /// the user clicks Delete.
     pub pending_delete_dir: Option<Vec<String>>,
+    /// File path staged for deletion, awaiting user confirmation in the
+    /// browser view (same dialog as directory deletes). Nothing is sent to
+    /// the daemon until the user clicks Delete.
+    pub pending_delete_file: Option<Vec<String>>,
     // Scrub
     pub scrub_result: Option<String>,
     // Admin
@@ -172,6 +176,7 @@ impl App {
             upload: UploadState::idle(),
             pending_drop: None,
             pending_delete_dir: None,
+            pending_delete_file: None,
             scrub_result: None,
             users: Vec::new(),
             groups: Vec::new(),
