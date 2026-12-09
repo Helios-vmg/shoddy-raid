@@ -1107,7 +1107,6 @@ dependencies = [
  "tonic-prost-build",
  "tonic-web",
  "tower-http",
- "vdisk",
 ]
 
 [[package]]

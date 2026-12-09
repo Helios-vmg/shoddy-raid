@@ -8,6 +8,10 @@ use anyhow::Result;
 /// Pads short data with zeros up to the logical superblock size (the read
 /// path takes only the first `needed` bytes, so padding is invisible).
 ///
+/// Each disk receives its full block (data subblocks + hash section) as ONE
+/// contiguous buffer in a SINGLE write — safe under parallel superblock
+/// writers and friendly to full-disk encryption.
+///
 /// Callers that write many superblocks in a row should open each disk ONCE
 /// (`LibSRaid::open_pool_disks`) and pass the handles here for every
 /// superblock, instead of re-opening the disks per call.
@@ -70,26 +74,25 @@ pub fn write_superblock_to_disks(
     // Move parity into the back of disk_data
     disk_data.push(parity);
 
-    // Compute BLAKE3 hashes for each subblock and append to each disk
-    for disk in disk_data.iter_mut() {
-        let mut hash_subblock = vec![0u8; 32 * 128]; // 32 bytes per hash * 128 subblocks
-        for (i, subblock) in disk.iter().enumerate() {
-            let hash = blake3::hash(subblock);
-            hash_subblock[i * 32..(i + 1) * 32].copy_from_slice(hash.as_bytes());
-        }
-        disk.push(hash_subblock);
-    }
-
-    // Write each disk's data to its corresponding file: the 128 data subblocks
-    // followed by the hash subblock, consecutively within that disk's block.
+    // Assemble each disk's full block — the 128 data subblocks followed by
+    // the hash section (32-byte BLAKE3 per subblock) — into ONE contiguous
+    // buffer of exactly BLOCK_SIZE bytes, and issue a SINGLE write per disk.
+    // One large write per disk is what keeps this safe under parallel
+    // superblock writers (no interleaved seeks on shared disks) and meshes
+    // with full-disk encryption, which sees each block as one IO unit.
     let base_offset = superblock_id * BLOCK_SIZE;
 
-    for (disk_idx, disk_data) in disk_data.iter().enumerate() {
-        let mut offset = base_offset;
-        for subblock_data in disk_data.iter() {
-            disk_files[disk_idx].write(offset, &subblock_data)?;
-            offset += subblock_data.len() as u64;
+    for (disk_idx, subblocks) in disk_data.iter().enumerate() {
+        let mut block_buf: Vec<u8> = Vec::with_capacity(BLOCK_SIZE as usize);
+        for subblock in subblocks {
+            block_buf.extend_from_slice(subblock);
         }
+        for subblock in subblocks {
+            let hash = blake3::hash(subblock);
+            block_buf.extend_from_slice(hash.as_bytes());
+        }
+        debug_assert_eq!(block_buf.len(), BLOCK_SIZE as usize);
+        disk_files[disk_idx].write(base_offset, &block_buf)?;
     }
 
     Ok(())

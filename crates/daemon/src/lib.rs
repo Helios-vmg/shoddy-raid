@@ -64,13 +64,14 @@ struct UploadSession {
     /// Pool geometry, read once at BeginUpload so per-superblock writes never
     /// re-query the database.
     geom: PoolGeometry,
-    /// The pool's disks, opened ONCE at BeginUpload and reused for every
-    /// superblock write of this session (instead of re-opening each disk —
-    /// with its header validation — per superblock). Shared via Arc so any
-    /// number of concurrent entry streams can use the same handles; the inner
-    /// mutex serializes actual writes. Dropped when the session is released
-    /// and no stream holds a clone anymore.
-    disks: std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
+    /// The pool's disks, opened ONCE at BeginUpload as UPLOAD_BLOCK_WINDOW
+    /// independent handle sets (instead of re-opening each disk — with its
+    /// header validation — per superblock). Each set is used by at most one
+    /// in-flight block at a time (the pipeline window), so parallel blocks
+    /// never contend on a shared write lock; the inner mutex remains as a
+    /// safety net. Dropped when the session is released and no stream holds a
+    /// clone anymore.
+    disks: Vec<std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>>,
     /// Shared container state for this session's virtual entries (all-or-
     /// nothing: either every field is set or none are). The virtual files of
     /// one upload are packed tightly into ONE physical file — a continuous
@@ -149,6 +150,93 @@ impl UploadCoordinator {
                 self.reserved_paths.remove(&p);
             }
         }
+    }
+}
+
+/// The number of logical superblocks that may be in flight (buffered or being
+/// written) per upload stream at once, and the number of independent disk
+/// handle sets each session pre-opens. Each set is used by at most one
+/// in-flight block at a time, so parallel blocks never contend on a shared
+/// write lock — and each writes its disjoint superblock region as a single
+/// contiguous block per disk (see `disk::write_superblock_to_disks`).
+const UPLOAD_BLOCK_WINDOW: usize = 4;
+
+/// Submits one logical superblock's data to be written by a blocking worker,
+/// using the session's pre-opened disk sets. The lock is acquired INSIDE the
+/// worker thread (`blocking_lock` panics in an async context; `spawn_blocking`
+/// runs outside one — exactly what it is for). Returns the worker handle;
+/// callers await it directly or through a [`BlockPipeline`] window.
+async fn submit_superblock_write(
+    disks: &[std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>],
+    slot: usize,
+    superblock_id: u64,
+    data: Vec<u8>,
+    geom: &PoolGeometry,
+) -> tokio::task::JoinHandle<Result<(), anyhow::Error>> {
+    let set = disks[slot % disks.len()].clone();
+    // PoolGeometry is Copy — copy it so the closure owns its data ('static).
+    let geom = *geom;
+    tokio::task::spawn_blocking(move || {
+        let mut disk_files = set.blocking_lock();
+        libsraid::disk::write_superblock_to_disks(superblock_id, data, &geom, &mut *disk_files)
+            .map_err(|e| anyhow::anyhow!("Failed to write superblock {}: {}", superblock_id, e))
+    })
+}
+
+/// Bounded window of in-flight superblock writes for one upload stream.
+/// `submit` awaits the oldest worker once [`UPLOAD_BLOCK_WINDOW`] blocks are
+/// already pending, so memory stays bounded (~window × logical superblock)
+/// even for huge files; `drain` waits for every remaining write — commit must
+/// never run while a block of the entry is still in flight.
+struct BlockPipeline {
+    disks: Vec<std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>>,
+    geom: PoolGeometry,
+    pending: std::collections::VecDeque<tokio::task::JoinHandle<Result<(), anyhow::Error>>>,
+}
+
+impl BlockPipeline {
+    fn new(
+        disks: &[std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>],
+        geom: &PoolGeometry,
+    ) -> Self {
+        BlockPipeline {
+            disks: disks.to_vec(),
+            geom: *geom,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Submits one block (slot = its global index within the file/container)
+    /// and enforces the in-flight window.
+    async fn submit(&mut self, slot: usize, superblock_id: u64, data: Vec<u8>) -> Result<()> {
+        if self.pending.len() >= UPLOAD_BLOCK_WINDOW {
+            let oldest = self.pending.pop_front().unwrap();
+            match oldest.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(join_err) => {
+                    return Err(anyhow::anyhow!("Superblock write worker failed: {}", join_err))
+                }
+            }
+        }
+        let handle = submit_superblock_write(&self.disks, slot, superblock_id, data, &self.geom).await;
+        self.pending.push_back(handle);
+        Ok(())
+    }
+
+    /// Awaits every in-flight write (in submission order), propagating the
+    /// first error.
+    async fn drain(&mut self) -> Result<()> {
+        while let Some(handle) = self.pending.pop_front() {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(join_err) => {
+                    return Err(anyhow::anyhow!("Superblock write worker failed: {}", join_err))
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -985,12 +1073,18 @@ impl PoolService for DaemonState {
         drop(tx);
 
         // Open the pool's disks ONCE for this session (geometry already read
-        // above). Every superblock write of every entry stream reuses these
-        // handles instead of re-opening each disk per superblock.
+        // above), as UPLOAD_BLOCK_WINDOW independent handle sets. Every
+        // superblock write of every entry stream reuses these handles instead
+        // of re-opening each disk per superblock; one set per in-flight block
+        // keeps parallel writes from contending on a shared lock.
         let geom = libsraid::db::get_geometry(raid.db_path())
             .map_err(|e| Status::internal(format!("Failed to read pool geometry: {}", e)))?;
-        let disks = raid.open_pool_disks()
-            .map_err(|e| Status::internal(format!("Failed to open pool disks: {}", e)))?;
+        let mut disks: Vec<std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>> = Vec::with_capacity(UPLOAD_BLOCK_WINDOW);
+        for _ in 0..UPLOAD_BLOCK_WINDOW {
+            let set = raid.open_pool_disks()
+                .map_err(|e| Status::internal(format!("Failed to open pool disks: {}", e)))?;
+            disks.push(std::sync::Arc::new(tokio::sync::Mutex::new(set)));
+        }
 
         let write_order: Vec<usize> = virtual_indices.clone();
         let session = UploadSession {
@@ -1005,7 +1099,7 @@ impl PoolService for DaemonState {
             all_or_nothing: first.all_or_nothing,
             logical_superblock_size,
             geom,
-            disks: std::sync::Arc::new(tokio::sync::Mutex::new(disks)),
+            disks,
             container_stream: std::sync::Arc::new(tokio::sync::Mutex::new(VirtualContainerStream {
                 buf: Vec::new(),
                 next_sb: 0,
@@ -1085,7 +1179,10 @@ impl PoolService for DaemonState {
             // re-queries the DB per superblock. The inner mutex serializes
             // writes across concurrent entry streams of the same session.
             let geom = session.geom.clone();
-            let disks = session.disks.clone();
+            // Clone the session's pre-opened disk handle sets (cheap Arc
+            // clones) so this stream never re-opens a disk or re-queries the DB
+            // per superblock. Each set serves at most one in-flight block.
+            let disks: Vec<std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>> = session.disks.iter().map(|d| d.clone()).collect();
             let container_stream = session.container_stream.clone();
             let container_hasher = session.container_hasher.clone();
             let container_sb_ids = session.container_superblock_ids.clone();
@@ -1110,18 +1207,23 @@ impl PoolService for DaemonState {
         let mut received: u64 = 0;
         let mut sb_buffer: Vec<u8> = Vec::new();
         let mut sb_index: usize = 0;
+        // Parallel block pipeline: each full logical superblock is submitted to
+        // a blocking worker (parity + subblock hashes + single-write-per-disk),
+        // up to UPLOAD_BLOCK_WINDOW in flight. The whole-file hash stays
+        // sequential at arrival order — blake3 has no parallel-combine API, and
+        // hashing ≤1 MiB chunks is cheap next to the network receive.
+        let mut pipeline = BlockPipeline::new(&disks, &geom);
 
-        // Process a single chunk: bounds-check, hash, buffer, and flush full
-        // superblocks to disk. (Reservation release on failure is the caller's
-        // job.)
+        // Process a single chunk: bounds-check, hash in arrival order, buffer,
+        // and submit full superblocks to the parallel pipeline. (Reservation
+        // release on failure is the caller's job.)
         async fn process_chunk(
             chunk: pb::WriteUploadFileChunk,
             entry_index: usize,
             file_size: u64,
             logical_superblock_size: u64,
             superblock_ids: &[u64],
-            geom: &PoolGeometry,
-            disks: &std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
+            pipeline: &mut BlockPipeline,
             hasher: &mut blake3::Hasher,
             received: &mut u64,
             sb_buffer: &mut Vec<u8>,
@@ -1139,19 +1241,16 @@ impl PoolService for DaemonState {
             while sb_buffer.len() >= logical_superblock_size as usize {
                 let buf = sb_buffer[..logical_superblock_size as usize].to_vec();
                 let sb_id = superblock_ids[*sb_index];
-                // Write directly to the session's pre-opened disks (opened once
-                // at BeginUpload). On failure the caller releases the reservation.
-                let mut disk_files = disks.lock().await;
-                if let Err(e) = libsraid::disk::write_superblock_to_disks(sb_id, buf, geom, &mut *disk_files) {
-                    return Err(anyhow::anyhow!("Failed to write superblock: {}", e));
-                }
+                // Submit to a blocking worker; the window bounds in-flight
+                // blocks. On failure the caller releases the reservation.
+                pipeline.submit(*sb_index, sb_id, buf).await?;
                 *sb_index += 1;
                 sb_buffer.drain(..logical_superblock_size as usize);
             }
             Ok(())
         }
 
-        if let Err(e) = process_chunk(first, entry_index, file_size, logical_superblock_size, &superblock_ids, &geom, &disks, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
+        if let Err(e) = process_chunk(first, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut pipeline, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
             // Any failure here (bounds check, mismatch, write error) must release
             // the reservation so it isn't leaked.
             let mut uploads = self.uploads.write().await;
@@ -1164,7 +1263,7 @@ impl PoolService for DaemonState {
             let msg = stream.message().await;
             match msg {
                 Ok(Some(chunk)) => {
-                    if let Err(e) = process_chunk(chunk, entry_index, file_size, logical_superblock_size, &superblock_ids, &geom, &disks, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
+                    if let Err(e) = process_chunk(chunk, entry_index, file_size, logical_superblock_size, &superblock_ids, &mut pipeline, &mut hasher, &mut received, &mut sb_buffer, &mut sb_index).await {
                         // Any failure here must release the reservation so it isn't leaked.
                         let mut uploads = self.uploads.write().await;
                         uploads.release(&session_id);
@@ -1192,13 +1291,26 @@ impl PoolService for DaemonState {
             )));
         }
 
-        // Flush any remaining partial superblock (padded by write_superblock).
+        // Every in-flight block of this entry must be on disk before it can
+        // be marked complete (commit may follow immediately).
+        if let Err(e) = pipeline.drain().await {
+            // Release the reservation so a failed write doesn't leak it
+            // (a leaked reservation blocks all future uploads until reset).
+            let mut uploads = self.uploads.write().await;
+            uploads.release(&session_id);
+            return Err(Status::internal(format!("Failed to write superblock: {}", e)));
+        }
+
+        // Flush any remaining partial superblock (padded by
+        // write_superblock_to_disks) through the same pipeline and wait for it.
         if !sb_buffer.is_empty() {
             let sb_id = superblock_ids[sb_index];
-            let mut disk_files = disks.lock().await;
-            if let Err(e) = libsraid::disk::write_superblock_to_disks(sb_id, sb_buffer, &geom, &mut *disk_files) {
-                // Release the reservation so a failed write doesn't leak it
-                // (a leaked reservation blocks all future uploads until reset).
+            if let Err(e) = pipeline.submit(sb_index, sb_id, sb_buffer).await {
+                let mut uploads = self.uploads.write().await;
+                uploads.release(&session_id);
+                return Err(Status::internal(format!("Failed to write superblock: {}", e)));
+            }
+            if let Err(e) = pipeline.drain().await {
                 let mut uploads = self.uploads.write().await;
                 uploads.release(&session_id);
                 return Err(Status::internal(format!("Failed to write superblock: {}", e)));
@@ -1291,27 +1403,32 @@ impl DaemonState {
         file_size: u64,
         logical_superblock_size: u64,
         geom: PoolGeometry,
-        disks: std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
+        disks: Vec<std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>>,
         container_stream: std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
         container_hasher: std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
         container_sb_ids: Vec<u64>,
     ) -> Result<Response<pb::WriteUploadFileResult>, Status> {
         let mut hasher = blake3::Hasher::new();
         let mut received: u64 = 0;
+        // Parallel block pipeline at the CONTAINER (physical file) level: each
+        // full container superblock cut from the shared buffer is one
+        // independent block, written by a blocking worker. The entry's own hash
+        // and the container stream hash stay sequential in arrival order —
+        // blake3 has no parallel-combine API.
+        let mut pipeline = BlockPipeline::new(&disks, &geom);
 
         // Append one chunk to the shared container stream, feed it to this
-        // entry's own hasher, and flush full logical superblocks from the
-        // shared buffer into the container's next superblock.
+        // entry's own hasher, and submit full logical superblocks cut from the
+        // shared buffer to the parallel pipeline (container level).
         async fn append_chunk(
             chunk: pb::WriteUploadFileChunk,
             entry_index: usize,
             file_size: u64,
             logical_superblock_size: u64,
-            geom: &PoolGeometry,
-            disks: &std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
             container_stream: &std::sync::Arc<tokio::sync::Mutex<VirtualContainerStream>>,
             container_hasher: &std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
             container_sb_ids: &[u64],
+            pipeline: &mut BlockPipeline,
             hasher: &mut blake3::Hasher,
             received: &mut u64,
         ) -> Result<()> {
@@ -1324,11 +1441,13 @@ impl DaemonState {
             *received += chunk.data.len() as u64;
             hasher.update(&chunk.data);
 
-            // Append to the shared stream and flush full superblocks. The
+            // Append to the shared stream and cut out full superblocks. The
             // container mutex serializes appends across this session's virtual
-            // entry streams (which run in write_order anyway).
+            // entry streams (which run in write_order anyway) and guards only
+            // the buffer bookkeeping — no disk IO happens while holding it.
             let mut cs = container_stream.lock().await;
             cs.buf.extend_from_slice(&chunk.data);
+            let mut flushed: Vec<(usize, u64, Vec<u8>)> = Vec::new();
             while cs.buf.len() >= logical_superblock_size as usize {
                 if cs.next_sb >= container_sb_ids.len() {
                     return Err(anyhow::anyhow!("Container stream exhausted its reserved superblocks"));
@@ -1336,21 +1455,25 @@ impl DaemonState {
                 let sb_id = container_sb_ids[cs.next_sb];
                 let buf = cs.buf[..logical_superblock_size as usize].to_vec();
                 cs.buf.drain(..logical_superblock_size as usize);
+                flushed.push((cs.next_sb, sb_id, buf));
                 cs.next_sb += 1;
+            }
+            drop(cs);
+
+            for (slot, sb_id, buf) in flushed {
                 // The shared hasher accumulates the whole concatenated stream —
                 // its digest becomes the container's stored hash at commit.
                 let mut ch = container_hasher.lock().await;
                 ch.update(&buf);
                 drop(ch);
-                let mut disk_files = disks.lock().await;
-                if let Err(e) = libsraid::disk::write_superblock_to_disks(sb_id, buf, geom, &mut *disk_files) {
-                    return Err(anyhow::anyhow!("Failed to write container superblock: {}", e));
-                }
+                // Submit to a blocking worker (parity + subblock hashes +
+                // single-write-per-disk); the window bounds in-flight blocks.
+                pipeline.submit(slot, sb_id, buf).await?;
             }
             Ok(())
         }
 
-        if let Err(e) = append_chunk(first, entry_index, file_size, logical_superblock_size, &geom, &disks, &container_stream, &container_hasher, &container_sb_ids, &mut hasher, &mut received).await {
+        if let Err(e) = append_chunk(first, entry_index, file_size, logical_superblock_size, &container_stream, &container_hasher, &container_sb_ids, &mut pipeline, &mut hasher, &mut received).await {
             // Any failure here must release the reservation so it isn't leaked.
             let mut uploads = self.uploads.write().await;
             uploads.release(&session_id);
@@ -1361,7 +1484,7 @@ impl DaemonState {
             let msg = stream.message().await;
             match msg {
                 Ok(Some(chunk)) => {
-                    if let Err(e) = append_chunk(chunk, entry_index, file_size, logical_superblock_size, &geom, &disks, &container_stream, &container_hasher, &container_sb_ids, &mut hasher, &mut received).await {
+                    if let Err(e) = append_chunk(chunk, entry_index, file_size, logical_superblock_size, &container_stream, &container_hasher, &container_sb_ids, &mut pipeline, &mut hasher, &mut received).await {
                         let mut uploads = self.uploads.write().await;
                         uploads.release(&session_id);
                         return Err(Status::invalid_argument(e.to_string()));
@@ -1384,6 +1507,14 @@ impl DaemonState {
                 "Upload stream ended early: received {} of {} bytes for entry {}",
                 received, file_size, entry_index
             )));
+        }
+
+        // All in-flight container superblock writes must be on disk before
+        // this entry can be marked complete (commit may follow immediately).
+        if let Err(e) = pipeline.drain().await {
+            let mut uploads = self.uploads.write().await;
+            uploads.release(&session_id);
+            return Err(Status::internal(format!("Failed to write container superblock: {}", e)));
         }
 
         // Finalize the entry's own hash and mark it complete. If it is the last
@@ -1458,7 +1589,7 @@ async fn finalize_container(
     container_hasher: &std::sync::Arc<tokio::sync::Mutex<blake3::Hasher>>,
     container_sb_ids: &[u64],
     geom: &PoolGeometry,
-    disks: &std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>,
+    disks: &[std::sync::Arc<tokio::sync::Mutex<Vec<BoxDevice>>>],
 ) -> Result<String> {
     let (tail, next_sb) = {
         let cs = container_stream.lock().await;
@@ -1471,9 +1602,13 @@ async fn finalize_container(
         let sb_id = container_sb_ids[next_sb];
         // Hash the tail first (write_superblock_to_disks takes ownership).
         container_hasher.lock().await.update(&tail);
-        let mut disk_files = disks.lock().await;
-        libsraid::disk::write_superblock_to_disks(sb_id, tail, geom, &mut *disk_files)
-            .map_err(|e| anyhow::anyhow!("Failed to write container tail superblock: {}", e))?;
+        // Write the tail through a blocking worker like every other block.
+        let handle = submit_superblock_write(disks, next_sb, sb_id, tail, geom).await;
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(anyhow::anyhow!("Failed to write container tail superblock: {}", e)),
+            Err(join_err) => return Err(anyhow::anyhow!("Container tail worker failed: {}", join_err)),
+        }
     }
     Ok(hex::encode(container_hasher.lock().await.finalize().as_bytes()))
 }

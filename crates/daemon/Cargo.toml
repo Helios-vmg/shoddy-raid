@@ -25,7 +25,6 @@ blake3 = "1.5"
 hex = "0.4"
 rand = "0.8"
 [dev-dependencies]
-vdisk = { path = "../vdisk" }
 tempfile = "3.10"
 tokio-stream = "0.1"
 [build-dependencies]

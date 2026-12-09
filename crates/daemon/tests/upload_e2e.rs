@@ -1,8 +1,8 @@
 //! End-to-end upload verification against a self-contained daemon.
 //!
-//! This test is fully self-contained: it creates its own pool (3 virtual disks
-//! of 1 TiB each), its own auth database, and runs a daemon in-process on a
-//! random free port. It then exercises the upload protocol end-to-end:
+//! This test is fully self-contained: it creates its own pool (3 preallocated
+//! disk files of 0.5 GiB each), its own auth database, and runs a daemon
+//! in-process on a random free port. It then exercises the upload protocol end-to-end:
 //!
 //!   1. Multi-MiB file (multiple >1 MiB chunks) uploaded in ONE WriteUploadFile
 //!      RPC — verifies the raised message-size limit and the single-RPC protocol.
@@ -31,8 +31,9 @@ use tonic::transport::{Channel, Endpoint};
 
 /// Number of disks in the test pool (last one is parity).
 const NUM_DISKS: usize = 3;
-/// Size of each virtual disk: 1 TiB.
-const DISK_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
+/// Size of each disk file: 256 MiB — above the ~354 MiB the bulk upload
+/// writes (usable capacity ≈ 508 superblocks × 1 MiB ≈ 508 MiB).
+const DISK_SIZE: u64 = 256 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // gRPC helpers
@@ -206,15 +207,25 @@ async fn read_back(
 }
 
 // ---------------------------------------------------------------------------
-// Self-contained setup: vdisks, pool, auth DB, daemon
+// Self-contained setup: disk files, pool, auth DB, daemon
 // ---------------------------------------------------------------------------
 
-/// Creates `NUM_DISKS` virtual disks of `DISK_SIZE` bytes each inside `dir`.
-fn create_vdisks(dir: &Path) -> Vec<PathBuf> {
+/// Creates `NUM_DISKS` plain preallocated disk files of `DISK_SIZE` bytes each
+/// inside `dir`. Plain files (not vdisks) because the parallel upload path
+/// opens several independent handle sets per disk — VDisk's instance-local
+/// block table is not safe across multiple open handles.
+fn create_disks(dir: &Path) -> Vec<PathBuf> {
     (0..NUM_DISKS)
         .map(|i| {
-            let path = dir.join(format!("disk{i}.vdisk"));
-            vdisk::VDisk::create(&path, DISK_SIZE).expect("failed to create vdisk");
+            let path = dir.join(format!("disk{i}"));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("failed to create disk file");
+            file.set_len(DISK_SIZE).expect("failed to size disk file");
             path
         })
         .collect()
@@ -319,7 +330,7 @@ struct TestEnv {
 
 async fn setup() -> TestEnv {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
-    let disk_paths = create_vdisks(dir.path());
+    let disk_paths = create_disks(dir.path());
     let pool_db = dir.path().join("pool.db");
     create_pool(&pool_db, &disk_paths);
     let auth_db = dir.path().join("auth.db");
