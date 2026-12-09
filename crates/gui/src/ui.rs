@@ -422,8 +422,6 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
             let sid = app.upload.session_id.clone();
             app.send(Command::AbortUpload { session_id: sid });
         }
-    } else {
-        ui.label("Tip: drag files or directories from your file manager onto this window to upload them here.");
     }
 
     ui.separator();
