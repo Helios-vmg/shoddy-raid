@@ -428,54 +428,60 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
 
     ui.separator();
 
-    // Entries table. Clone the list first: send() needs &mut app, which
-    // conflicts with an iterator holding a borrow of entries.
+    // Entries table, scrollable on its own: the breadcrumb and controls above
+    // stay fixed while a long listing overflows the window. Clone the list
+    // first: send() needs &mut app, which conflicts with an iterator holding
+    // a borrow of entries.
     let entries = app.entries.clone();
-    for entry in &entries {
-        ui.horizontal(|ui| {
-            if entry.is_dir {
-                ui.label("📁");
-                let name = entry.name.clone();
-                if ui.button(name).clicked() {
-                    let mut path = app.current_path.clone();
-                    path.push(entry.name.clone());
-                    app.send(Command::ListDir { path });
-                }
-                // Recursive delete is destructive (removes the whole subtree),
-                // so stage it for confirmation instead of sending immediately.
-                if ui.button("Delete dir").clicked() {
-                    let mut path = app.current_path.clone();
-                    path.push(entry.name.clone());
-                    app.pending_delete_dir = Some(path);
-                }
-            } else {
-                ui.label("📄");
-                ui.label(format!(
-                    "{}  ({} bytes, hash={}, aon={}, sbs={})",
-                    entry.name,
-                    entry.file_size,
-                    short_hash(&entry.stored_hash),
-                    entry.all_or_nothing,
-                    entry.superblock_count,
-                ));
-                if ui.button("Download").clicked() {
-                    let mut path = app.current_path.clone();
-                    path.push(entry.name.clone());
-                    let save_to = rfd::FileDialog::new()
-                        .set_file_name(&entry.name)
-                        .save_file();
-                    if let Some(save_to) = save_to {
-                        app.send(Command::Download { path, save_to });
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for entry in &entries {
+                ui.horizontal(|ui| {
+                    if entry.is_dir {
+                        ui.label("📁");
+                        let name = entry.name.clone();
+                        if ui.button(name).clicked() {
+                            let mut path = app.current_path.clone();
+                            path.push(entry.name.clone());
+                            app.send(Command::ListDir { path });
+                        }
+                        // Recursive delete is destructive (removes the whole subtree),
+                        // so stage it for confirmation instead of sending immediately.
+                        if ui.button("Delete dir").clicked() {
+                            let mut path = app.current_path.clone();
+                            path.push(entry.name.clone());
+                            app.pending_delete_dir = Some(path);
+                        }
+                    } else {
+                        ui.label("📄");
+                        ui.label(format!(
+                            "{}  ({} bytes, hash={}, aon={}, sbs={})",
+                            entry.name,
+                            entry.file_size,
+                            short_hash(&entry.stored_hash),
+                            entry.all_or_nothing,
+                            entry.superblock_count,
+                        ));
+                        if ui.button("Download").clicked() {
+                            let mut path = app.current_path.clone();
+                            path.push(entry.name.clone());
+                            let save_to = rfd::FileDialog::new()
+                                .set_file_name(&entry.name)
+                                .save_file();
+                            if let Some(save_to) = save_to {
+                                app.send(Command::Download { path, save_to });
+                            }
+                        }
+                        if ui.button("Delete").clicked() {
+                            let mut path = app.current_path.clone();
+                            path.push(entry.name.clone());
+                            app.send(Command::DeleteFile { path });
+                        }
                     }
-                }
-                if ui.button("Delete").clicked() {
-                    let mut path = app.current_path.clone();
-                    path.push(entry.name.clone());
-                    app.send(Command::DeleteFile { path });
-                }
+                });
             }
         });
-    }
 }
 
 fn short_hash(h: &str) -> String {
@@ -648,6 +654,16 @@ fn draw_delete_dir_dialog(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn draw_admin(ui: &mut egui::Ui, app: &mut App) {
+    // The admin view is long (users, groups, edit panels); make the whole
+    // body scrollable when it overflows the window.
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            draw_admin_body(ui, app);
+        });
+}
+
+fn draw_admin_body(ui: &mut egui::Ui, app: &mut App) {
     ui.heading("Admin tools");
 
     // Change own password
