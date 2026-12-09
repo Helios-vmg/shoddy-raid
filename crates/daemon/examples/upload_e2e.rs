@@ -170,6 +170,26 @@ async fn main() -> Result<()> {
     println!("UPLOAD after_leak.bin: committed={}", r3.committed);
     assert!(r3.committed, "upload after a failed one must succeed (reservation released)");
 
+    // 5. Regression: uploading INTO an existing directory used to be rejected
+    //    with "Path ... refers to a directory, not a file". The daemon's
+    //    BeginUpload path check must treat an existing directory as a valid
+    //    destination prefix and only reject the final component if it exists.
+    let dir_data = vec![0x3Eu8; 409_600];
+    let r4 = upload_one(&mut pool, &token, &["subdir", "nested.bin"], dir_data.clone()).await?;
+    println!("UPLOAD subdir/nested.bin: committed={}", r4.committed);
+    assert!(r4.committed, "upload into an existing directory must succeed");
+    let ok_nested = read_back(&mut pool, &token, &["subdir", "nested.bin"], dir_data.len()).await?;
+    println!("READ subdir/nested.bin: hash_match_and_size_ok={}", ok_nested);
+    assert!(ok_nested, "file inside existing directory must read back with matching hash");
+
+    // 6. Regression: a file whose name collides with an EXISTING DIRECTORY
+    //    (the final component is a directory) must still be rejected — the
+    //    fix for #5 must not silently allow overwriting a directory's slot.
+    match upload_one(&mut pool, &token, &["subdir"], vec![0u8; 1024]).await {
+        Ok(_) => anyhow::bail!("uploading a file onto an existing directory must be rejected"),
+        Err(e) => println!("DIR-COLLISION: rejected as expected ({})", e),
+    }
+
     println!("\nALL UPLOAD E2E CHECKS PASSED");
     Ok(())
 }

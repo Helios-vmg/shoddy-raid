@@ -181,20 +181,43 @@ pub fn get_file_id_with_tx(tx: &Transaction, dst_path: &[&str]) -> Result<Option
         Err(err) => return Err(anyhow::anyhow!("Database query error: {}", err)),
     };
 
+    // A directory at this path is NOT a file: report it as absent. Callers
+    // (file_exists_with_tx, upload validation, delete) all treat the result
+    // as "is there a FILE here", so an existing directory must be Ok(None),
+    // not an error — otherwise uploading into an existing directory fails.
     if is_dir {
-        let path = utils::join_path(dst_path);
-        Err(anyhow::anyhow!(
-            "Path '{path:?}' refers to a directory, not a file"
-        ))
+        Ok(None)
     } else {
         Ok(Some(id))
     }
 }
 
 /// Checks if a file with the given path exists in the database's filesystem.
-/// path_components is a vector of directory/file names representing the path.
+/// A directory at this path is NOT a file: it reports false (see
+/// `get_file_id_with_tx`). Use `is_dir_with_tx` to distinguish "absent" from
+/// "exists as a directory".
 pub fn file_exists_with_tx(tx: &Transaction, dst_path: &[&str]) -> Result<bool> {
     Ok(get_file_id_with_tx(tx, dst_path)?.is_some())
+}
+
+/// Checks if the path exists in the database's filesystem AS A DIRECTORY.
+/// Returns false for both "absent" and "exists as a file".
+pub fn is_dir_with_tx(tx: &Transaction, dst_path: &[&str]) -> Result<bool> {
+    let root_id: i64 = tx.query_row("SELECT root FROM fs_root", [], |row| row.get(0))?;
+
+    let mut current_id = root_id;
+    for component in dst_path.iter() {
+        match tx.query_row(
+            "SELECT id, is_dir FROM fs WHERE parent = ?1 AND name = ?2",
+            (current_id, *component),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok((id, 1)) => current_id = id,
+            _ => return Ok(false), // absent or a file: not a directory path
+        }
+    }
+
+    Ok(true)
 }
 
 /// Checks if a file with the given path exists in the database's filesystem.

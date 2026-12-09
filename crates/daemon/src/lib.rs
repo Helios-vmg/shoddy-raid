@@ -734,9 +734,12 @@ impl PoolService for DaemonState {
             let full_path: Vec<String> = req.dst_root.iter().cloned().chain(entry.path_components.iter().cloned()).collect();
             let full_path_strs: Vec<&str> = full_path.iter().map(|s| s.as_str()).collect();
 
-            // The file itself must not exist in the pool.
+            // The file itself must not exist in the pool — neither as a file
+            // nor as a directory (a directory at that path cannot hold a file).
             if libsraid::db::file_exists_with_tx(&tx, &full_path_strs)
                 .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
+                || libsraid::db::is_dir_with_tx(&tx, &full_path_strs)
+                    .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
             {
                 return Err(Status::already_exists(format!(
                     "Path '{}' already exists in the pool",
@@ -759,9 +762,9 @@ impl PoolService for DaemonState {
                 }
                 // Reserve the prefix only if it does not already exist as a
                 // directory in the pool (existing dirs are shared, not reserved).
-                if !libsraid::db::file_exists_with_tx(&tx, &prefix_strs)
-                    .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
-                {
+                let is_existing_dir = libsraid::db::is_dir_with_tx(&tx, &prefix_strs)
+                    .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?;
+                if !is_existing_dir {
                     reserved_paths.insert(prefix);
                 }
             }
