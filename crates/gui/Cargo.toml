@@ -12,6 +12,7 @@ rfd = "0.18"
 tonic = { version = "0.14", features = ["tls-aws-lc"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 tokio-stream = "0.1"
+futures-util = "0.3"
 anyhow = "1.0"
 hex = "0.4"
 serde_json = "1.0"

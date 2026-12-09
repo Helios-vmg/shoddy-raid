@@ -10,6 +10,7 @@
 use crate::client::{self, stream_upload_file, with_session};
 use crate::messages::{Command, Event};
 use daemon::pb;
+use futures_util::StreamExt; // for .chain() on the BeginUpload entry batches
 use std::io::Write;
 use std::sync::mpsc as std_mpsc;
 
@@ -203,7 +204,7 @@ pub fn spawn_worker(
                         }
                         // Header message first (the daemon reads dst_root and
                         // all_or_nothing from it), then the entry batches.
-                        let stream = futures_util::stream::once(async { pb::BeginUploadRequest {
+                        let stream = futures_util::stream::once(async move { pb::BeginUploadRequest {
                             dst_root,
                             entries: Vec::new(),
                             all_or_nothing,

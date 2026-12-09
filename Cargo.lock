@@ -1960,6 +1960,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "futures-util",
  "hex",
  "rfd",
  "serde",
