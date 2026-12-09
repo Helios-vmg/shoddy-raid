@@ -29,14 +29,30 @@ async fn upload_one(
     path: &[&str],
     data: Vec<u8>,
 ) -> Result<pb::WriteUploadFileResult> {
-    let begin = pool.begin_upload(with_session(pb::BeginUploadRequest {
-        dst_root: Vec::<String>::new(),
-        all_or_nothing: 0,
-        entries: vec![pb::UploadEntry {
-            path_components: path.iter().map(|s| s.to_string()).collect(),
-            file_size: data.len() as u64,
-        }],
-    }, token)).await?;
+    // BeginUpload is client-streaming: header message (dst_root +
+    // all_or_nothing) first, then the entry batches.
+    // Clone before moving into the thread (path/data are used later).
+    let path_owned: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+    let file_size = data.len() as u64;
+    let (tx, rx) = tokio::sync::mpsc::channel::<pb::BeginUploadRequest>(2);
+    std::thread::spawn(move || {
+        tx.blocking_send(pb::BeginUploadRequest {
+            dst_root: Vec::<String>::new(),
+            all_or_nothing: 0,
+            entries: Vec::new(),
+        }).ok();
+        tx.blocking_send(pb::BeginUploadRequest {
+            dst_root: Vec::<String>::new(),
+            all_or_nothing: 0,
+            entries: vec![pb::UploadEntry { path_components: path_owned, file_size }],
+        }).ok();
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut map = MetadataMap::new();
+    map.insert("shoddyraid-session", token.parse().unwrap());
+    let mut request = tonic::Request::new(stream);
+    *request.metadata_mut() = map;
+    let begin = pool.begin_upload(request).await?;
     let session_id = begin.into_inner().session_id;
 
     const CHUNK: usize = 1024 * 1024;

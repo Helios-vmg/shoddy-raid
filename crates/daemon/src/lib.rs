@@ -6,6 +6,7 @@ use libsraid::device::BoxDevice;
 use libsraid::{LibSRaid, PoolGeometry};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use rusqlite::Transaction;
 use tonic::{Request, Response, Status, transport::Server};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -102,6 +103,69 @@ impl UploadCoordinator {
             }
         }
     }
+}
+
+/// Validates one declared entry against the pool and other active sessions:
+/// the file path must not exist (as file or directory), no intermediate
+/// prefix may be a file, and nothing may already be reserved by another
+/// session. Newly needed directory prefixes are added to `reserved_paths`.
+fn validate_upload_entry(
+    tx: &Transaction,
+    uploads: &UploadCoordinator,
+    dst_root: &[String],
+    entry: &pb::UploadEntry,
+    reserved_paths: &mut HashSet<Vec<String>>,
+) -> Result<(), Status> {
+    let full_path: Vec<String> = dst_root.iter().cloned().chain(entry.path_components.iter().cloned()).collect();
+    let full_path_strs: Vec<&str> = full_path.iter().map(|s| s.as_str()).collect();
+
+    // The file itself must not exist in the pool — neither as a file nor as a
+    // directory (a directory at that path cannot hold a file).
+    if libsraid::db::file_exists_with_tx(tx, &full_path_strs)
+        .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
+        || libsraid::db::is_dir_with_tx(tx, &full_path_strs)
+            .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
+    {
+        return Err(Status::already_exists(format!(
+            "Path '{}' already exists in the pool",
+            path_from_components(&full_path_strs).display()
+        )));
+    }
+
+    // Every intermediate directory prefix must not be a file, and must not be
+    // claimed by another active session.
+    for i in 1..full_path.len() {
+        let prefix = full_path[..i].to_vec();
+        let prefix_strs: Vec<&str> = prefix.iter().map(|s| s.as_str()).collect();
+        if libsraid::db::file_exists_with_tx(tx, &prefix_strs)
+            .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
+        {
+            return Err(Status::already_exists(format!(
+                "Path '{}' already exists in the pool",
+                path_from_components(&prefix_strs).display()
+            )));
+        }
+        // Reserve the prefix only if it does not already exist as a directory
+        // in the pool (existing dirs are shared, not reserved).
+        let is_existing_dir = libsraid::db::is_dir_with_tx(tx, &prefix_strs)
+            .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?;
+        if !is_existing_dir {
+            reserved_paths.insert(prefix);
+        }
+    }
+
+    // The full file path is always reserved (it must not exist).
+    reserved_paths.insert(full_path.clone());
+
+    // Check against other active sessions' reservations.
+    if uploads.reserved_paths.contains(&full_path) {
+        return Err(Status::already_exists(format!(
+            "Path '{}' is already reserved by another active upload",
+            path_from_components(&full_path_strs).display()
+        )));
+    }
+
+    Ok(())
 }
 
 /// Result of committing an upload session.
@@ -723,10 +787,26 @@ impl PoolService for DaemonState {
 
     async fn begin_upload(
         &self,
-        request: Request<pb::BeginUploadRequest>,
+        request: Request<tonic::Streaming<pb::BeginUploadRequest>>,
     ) -> Result<Response<pb::BeginUploadResponse>, Status> {
         self.require_permission(request.metadata(), "PoolService/Upload").await?;
-        let req = request.into_inner();
+        let mut stream = request.into_inner();
+
+        // First message: dst_root + all_or_nothing (the session header).
+        let first = stream.message().await.map_err(|e| Status::cancelled(format!("BeginUpload stream error: {}", e)))?;
+        let Some(first) = first else {
+            return Err(Status::invalid_argument("BeginUpload stream was empty"));
+        };
+
+        // Drain the rest of the declaration, validating every entry as it
+        // arrives. Entries are streamed in bounded batches by the client, so
+        // no single gRPC message grows with the number of files — a directory
+        // with thousands of entries never hits the 4 MiB default message
+        // limit (a unary request carrying all entries would).
+        let mut req_entries: Vec<pb::UploadEntry> = first.entries.clone();
+        while let Some(msg) = stream.message().await.map_err(|e| Status::cancelled(format!("BeginUpload stream error: {}", e)))? {
+            req_entries.extend(msg.entries);
+        }
 
         let session_id = generate_token();
 
@@ -751,59 +831,13 @@ impl PoolService for DaemonState {
 
         let tx = raid.conn().transaction().map_err(|e| Status::internal(e.to_string()))?;
         let mut reserved_paths: HashSet<Vec<String>> = HashSet::new();
-        let mut entries: Vec<UploadEntryMeta> = Vec::with_capacity(req.entries.len());
+        let mut entries: Vec<UploadEntryMeta> = Vec::with_capacity(req_entries.len());
         let mut total_superblocks: u64 = 0;
 
-        for entry in &req.entries {
-            let full_path: Vec<String> = req.dst_root.iter().cloned().chain(entry.path_components.iter().cloned()).collect();
-            let full_path_strs: Vec<&str> = full_path.iter().map(|s| s.as_str()).collect();
+        for entry in &req_entries {
+            validate_upload_entry(&tx, &uploads, &first.dst_root, entry, &mut reserved_paths)?;
 
-            // The file itself must not exist in the pool — neither as a file
-            // nor as a directory (a directory at that path cannot hold a file).
-            if libsraid::db::file_exists_with_tx(&tx, &full_path_strs)
-                .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
-                || libsraid::db::is_dir_with_tx(&tx, &full_path_strs)
-                    .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
-            {
-                return Err(Status::already_exists(format!(
-                    "Path '{}' already exists in the pool",
-                    path_from_components(&full_path_strs).display()
-                )));
-            }
-
-            // Every intermediate directory prefix must not be a file, and must
-            // not be claimed by another active session.
-            for i in 1..full_path.len() {
-                let prefix = full_path[..i].to_vec();
-                let prefix_strs: Vec<&str> = prefix.iter().map(|s| s.as_str()).collect();
-                if libsraid::db::file_exists_with_tx(&tx, &prefix_strs)
-                    .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?
-                {
-                    return Err(Status::already_exists(format!(
-                        "Path '{}' already exists in the pool",
-                        path_from_components(&prefix_strs).display()
-                    )));
-                }
-                // Reserve the prefix only if it does not already exist as a
-                // directory in the pool (existing dirs are shared, not reserved).
-                let is_existing_dir = libsraid::db::is_dir_with_tx(&tx, &prefix_strs)
-                    .map_err(|e| Status::internal(format!("Failed to check path: {}", e)))?;
-                if !is_existing_dir {
-                    reserved_paths.insert(prefix);
-                }
-            }
-
-            // The full file path is always reserved (it must not exist).
-            reserved_paths.insert(full_path.clone());
-
-            // Check against other active sessions' reservations.
-            if uploads.reserved_paths.contains(&full_path) {
-                return Err(Status::already_exists(format!(
-                    "Path '{}' is already reserved by another active upload",
-                    path_from_components(&full_path_strs).display()
-                )));
-            }
-
+            let full_path: Vec<String> = first.dst_root.iter().cloned().chain(entry.path_components.iter().cloned()).collect();
             let needed = entry.file_size.div_ceil(logical_superblock_size);
             total_superblocks += needed;
             entries.push(UploadEntryMeta {
@@ -838,7 +872,7 @@ impl PoolService for DaemonState {
         if entries.iter().all(|e| e.file_size == 0) {
             drop(tx);
             let empty_hashes: HashMap<usize, String> = HashMap::new();
-            let stats = commit_upload(&mut raid, &entries, &empty_hashes, req.all_or_nothing)
+            let stats = commit_upload(&mut raid, &entries, &empty_hashes, first.all_or_nothing)
                 .map_err(|e| Status::internal(format!("Failed to commit upload: {}", e)))?;
             return Ok(Response::new(pb::BeginUploadResponse {
                 session_id,
@@ -866,7 +900,7 @@ impl PoolService for DaemonState {
             active_streams: HashSet::new(),
             finalized_hashes: HashMap::new(),
             reserved_paths,
-            all_or_nothing: req.all_or_nothing,
+            all_or_nothing: first.all_or_nothing,
             logical_superblock_size,
             geom,
             disks: std::sync::Arc::new(tokio::sync::Mutex::new(disks)),

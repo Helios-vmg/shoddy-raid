@@ -1090,6 +1090,7 @@ dependencies = [
  "blake3",
  "certgen",
  "clap",
+ "futures-util",
  "hex",
  "libsraid",
  "prost",

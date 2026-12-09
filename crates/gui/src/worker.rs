@@ -175,15 +175,44 @@ pub fn spawn_worker(
                     Command::BeginUpload { dst_root, entries, all_or_nothing } => {
                         let tok = token.clone().unwrap_or_default();
                         let Some(c) = client.as_ref() else { continue };
-                        let req_entries = entries.iter().map(|e| pb::UploadEntry {
+                        // BeginUpload is client-streaming: the first message
+                        // carries dst_root + all_or_nothing, then one entry per
+                        // message in bounded batches. No single gRPC message
+                        // grows with the number of files, so a directory with
+                        // thousands of entries never hits the 4 MiB default
+                        // message limit (a unary request carrying them all would).
+                        let req_entries: Vec<pb::UploadEntry> = entries.iter().map(|e| pb::UploadEntry {
                             path_components: e.path_components.clone(),
                             file_size: e.file_size,
                         }).collect();
-                        let resp = c.pool().begin_upload(with_session(pb::BeginUploadRequest {
+                        const BATCH_BYTES: usize = 1024 * 1024; // ~1 MiB per message
+                        let mut batches: Vec<Vec<pb::UploadEntry>> = Vec::new();
+                        let mut cur: Vec<pb::UploadEntry> = Vec::new();
+                        let mut cur_bytes: usize = 0;
+                        for e in req_entries {
+                            let sz = e.path_components.iter().map(|s| s.len()).sum::<usize>() + 8;
+                            if !cur.is_empty() && cur_bytes + sz > BATCH_BYTES {
+                                batches.push(std::mem::take(&mut cur));
+                                cur_bytes = 0;
+                            }
+                            cur_bytes += sz;
+                            cur.push(e);
+                        }
+                        if !cur.is_empty() {
+                            batches.push(cur);
+                        }
+                        // Header message first (the daemon reads dst_root and
+                        // all_or_nothing from it), then the entry batches.
+                        let stream = futures_util::stream::once(async { pb::BeginUploadRequest {
                             dst_root,
-                            entries: req_entries,
+                            entries: Vec::new(),
                             all_or_nothing,
-                        }, &tok)).await;
+                        }}).chain(futures_util::stream::iter(batches.into_iter().map(|batch| pb::BeginUploadRequest {
+                            dst_root: Vec::<String>::new(),
+                            entries: batch,
+                            all_or_nothing: 0,
+                        })));
+                        let resp = c.pool().begin_upload(with_session(stream, &tok)).await;
                         match resp {
                             Ok(r) => {
                                 let b = r.into_inner();

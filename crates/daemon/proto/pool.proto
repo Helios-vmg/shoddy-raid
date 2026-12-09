@@ -54,7 +54,13 @@ service PoolService {
   // the daemon checks for conflicts against existing pool paths AND against
   // other active upload sessions, then reserves the needed superblocks purely
   // in memory (no DB writes). The reservation is held until the session ends.
-  rpc BeginUpload (BeginUploadRequest) returns (BeginUploadResponse);
+  //
+  // Client-streaming: the FIRST message carries dst_root and all_or_nothing;
+  // every subsequent message declares one UploadEntry. Entries are sent in
+  // bounded batches by the client, so no single gRPC message grows with the
+  // number of files — a directory with thousands of entries never hits the
+  // default 4 MiB message limit (a unary request carrying all entries would).
+  rpc BeginUpload (stream BeginUploadRequest) returns (BeginUploadResponse);
 
   // Uploads one file of an active session. Client-streaming: sends that
   // entry's bytes in order, max 1 MiB per message. When the entry reaches its
@@ -263,10 +269,14 @@ message UploadEntry {
 message BeginUploadRequest {
   // Pool path prefix under which the entries are created (may be empty for
   // the pool root). Every component must not exist as a file in the pool.
+  // Set on the FIRST message of the stream; ignored afterwards.
   repeated string dst_root = 1;
   // The files to create, with their exact sizes. Regular files only.
+  // Each message declares one entry (the client batches them so no single
+  // message exceeds a few MiB).
   repeated UploadEntry entries = 2;
   // Per-file all-or-nothing configuration applied to every file in this upload.
+  // Set on the FIRST message of the stream; ignored afterwards.
   int64 all_or_nothing = 3;
 }
 
