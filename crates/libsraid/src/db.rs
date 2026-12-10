@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 #[allow(dead_code)]
 const BLOCK_SIZE: u64 = 516 * 1024; // 516 KiB
 
+/// A superblock that has accumulated this many read errors is retired from
+/// allocation: it no longer counts as free space. The counter is a property of
+/// the slot, so freeing the slot (releasing its file) does NOT reset it — new
+/// data must not be written onto a sector with a history of read failures.
+const MAX_READ_ERRORS: i64 = 5;
+
 #[allow(dead_code)]
 pub struct DiskInfo {
     pub id: i64,
@@ -26,8 +32,8 @@ pub fn get_free_superblocks_with_tx(tx: &Transaction, required: i64) -> Result<V
     // Get the IDs of free superblocks
     let mut superblock_ids = Vec::with_capacity(required as usize);
     let mut stmt =
-        tx.prepare("SELECT id FROM superblocks WHERE physical_file_id IS NULL LIMIT ?1")?;
-    let superblock_iter = stmt.query_map((required,), |row| row.get(0))?;
+        tx.prepare("SELECT id FROM superblocks WHERE physical_file_id IS NULL AND read_errors < ?1 ORDER BY read_errors ASC, id ASC LIMIT ?2")?;
+    let superblock_iter = stmt.query_map((MAX_READ_ERRORS, required), |row| row.get(0))?;
 
     for superblock_id in superblock_iter {
         superblock_ids.push(superblock_id?);
@@ -43,6 +49,43 @@ pub fn get_free_superblocks_with_tx(tx: &Transaction, required: i64) -> Result<V
     }
 
     Ok(superblock_ids)
+}
+
+/// Returns the number of free superblocks: unassigned to any physical file and
+/// not retired (`read_errors < MAX_READ_ERRORS`). This is the single source of
+/// truth for "how much space is available" — every capacity check must use it.
+pub fn count_free_superblocks_with_tx(tx: &Transaction) -> Result<i64> {
+    let mut stmt = tx.prepare("SELECT COUNT(*) FROM superblocks WHERE physical_file_id IS NULL AND read_errors < ?1")?;
+    Ok(stmt.query_row([MAX_READ_ERRORS], |row| row.get(0))?)
+}
+
+/// Returns the number of files in the pool (fs entries that are not directories
+/// and reference a file record).
+pub fn count_files_with_tx(tx: &Transaction) -> Result<i64> {
+    let mut stmt = tx.prepare("SELECT COUNT(*) FROM fs WHERE is_dir = 0 AND file_id IS NOT NULL")?;
+    Ok(stmt.query_row([], |row| row.get(0))?)
+}
+
+/// Returns the total stored bytes across all physical files. Virtual slices are
+/// already counted inside their container's size, so summing `physical_files`
+/// alone is exact.
+pub fn sum_stored_bytes_with_tx(tx: &Transaction) -> Result<i64> {
+    let mut stmt = tx.prepare("SELECT COALESCE(SUM(size), 0) FROM physical_files")?;
+    Ok(stmt.query_row([], |row| row.get(0))?)
+}
+
+/// Returns the number of superblocks currently assigned to a physical file.
+pub fn count_allocated_superblocks_with_tx(tx: &Transaction) -> Result<i64> {
+    let mut stmt = tx.prepare("SELECT COUNT(DISTINCT id) FROM superblocks WHERE physical_file_id IS NOT NULL")?;
+    Ok(stmt.query_row([], |row| row.get(0))?)
+}
+
+/// Number of retired superblocks — slots whose `read_errors` has reached the
+/// [`MAX_READ_ERRORS`] threshold and which are therefore excluded from
+/// allocation (the exact complement of [`count_free_superblocks_with_tx`]).
+pub fn count_retired_superblocks_with_tx(tx: &Transaction) -> Result<i64> {
+    let mut stmt = tx.prepare("SELECT COUNT(*) FROM superblocks WHERE read_errors >= ?1")?;
+    Ok(stmt.query_row([MAX_READ_ERRORS], |row| row.get(0))?)
 }
 
 fn string_to_path(s: String) -> PathBuf {
@@ -138,11 +181,7 @@ pub fn has_enough_space_for_sizes_with_tx(tx: &Transaction, file_sizes: &[u64]) 
         .map(|size| size.div_ceil(superblock_size))
         .sum();
 
-    // Check if there are enough free superblocks
-    let mut stmt = tx.prepare("SELECT COUNT(*) FROM superblocks WHERE physical_file_id IS NULL")?;
-    let available_superblocks: i64 = stmt.query_row((), |row| row.get(0))?;
-
-    Ok(available_superblocks >= required_superblocks as i64)
+    Ok(count_free_superblocks_with_tx(tx)? >= required_superblocks as i64)
 }
 
 pub fn get_file_id_with_tx(tx: &Transaction, dst_path: &[&str]) -> Result<Option<i64>> {

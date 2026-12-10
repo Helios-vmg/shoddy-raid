@@ -305,9 +305,12 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
                     );
                     info_row(ui, "Logical superblock size".into(), fmt_bytes(info.logical_superblock_size));
 
-                    if !info.unusable_superblock_ids.is_empty() {
-                        let ids = info.unusable_superblock_ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ");
-                        info_row(ui, format!("Unusable superblocks ({})", info.unusable_superblocks), ids);
+                    if info.unusable_superblocks > 0 {
+                        info_row(
+                            ui,
+                            "Unusable superblocks (retired)".into(),
+                            info.unusable_superblocks.to_string(),
+                        );
                     } else {
                         info_row(ui, "Unusable superblocks".into(), "none detected".into());
                     }

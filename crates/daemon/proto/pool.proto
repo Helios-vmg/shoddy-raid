@@ -141,10 +141,10 @@ message InfoResult {
   uint64 used_bytes = 14;
   // Free space: usable_pool_bytes - used_bytes, clamped to >= 0.
   uint64 free_bytes = 15;
-  // Number of superblocks with read_errors > 0 (damage observed on reads/scrubs).
+  // Number of retired superblocks (read_errors reached the retirement
+  // threshold), i.e. slots excluded from allocation and free-space counts.
   uint64 unusable_superblocks = 16;
-  // IDs of the unusable superblocks, in ascending order.
-  repeated uint64 unusable_superblock_ids = 17;
+  reserved 17; // was: repeated uint64 unusable_superblock_ids
 }
 
 message ReadFileRequest {

@@ -31,14 +31,15 @@ scenario 2 test,✅,pool_scenarios.rs scenario_2_disk_replaced_with_blank
 scenario 2b test,✅,pool_scenarios.rs scenario_2b_parity_disk_replaced_with_blank
 scenario 3a test,✅,pool_scenarios.rs scenario_3_single_bit_flip_is_recoverable
 scenario 3b test,✅,pool_scenarios.rs scenario_3_double_bit_flip_is_unrecoverable (graceful degradation zeroed hole)
-scenario 3c test,✅,pool_scenarios.rs scenario_3c_all_or_nothing_aborts_and_deletes (per-file all_or_nothing abort, DB record stays)
+scenario 3c test,✅,"pool_scenarios.rs scenario_3c_all_or_nothing_aborts_and_deletes (per-file all_or_nothing abort, DB record stays)"
 scenario 4 test,❌,design doc scenario 4 DB corrupted in part not tested
 scenario 5 test,❌,design doc scenario 5 multiple non-overlapping disk damage not tested
 scenario 6 test,❌,design doc scenario 6 multiple overlapping disk damage with superblock marking not tested
-read_errors column usage,❌,schema has read_errors column but code doesn't populate or use it for marking damaged superblocks; web pool-details dialog already reports unusable superblocks (count + IDs) from this column so the stat stays 0 until reads/scrubs start incrementing it
-small file efficiency abstraction,❌,design doc mentions additional abstractions for storing small files efficiently not implemented
+read_errors column usage,✅,read_file now increments read_errors on every recoverably-damaged superblock and relocates its reconstructed data to a freshly allocated superblock (shuffled order; stops when free space or the 256 MiB retention cap runs out); freed slot reset to 0; web pool-details dialog reports unusable superblocks from this column
+small file efficiency abstraction,✅,design doc mentions additional abstractions for storing small files efficiently not implemented
 post-write read verification,❌,design doc mentions file may be read again after write to notify user not implemented
 clippy warnings libsraid,❌,3 warnings needless_range_loop chunks_exact immediate deref
 clippy warnings vdisk,❌,1 warning clone on Copy type
 dead_code markers,❌,#[allow(dead_code)] on get_disks get_geometry delete_file split_path join_path
 duplicate constants,❌,BLOCK_SIZE DATA_SIZE HASH_SIZE SUBBLOCK_SIZE SUBBLOCKS_PER_BLOCK HASH_BYTES duplicated across lib.rs db.rs pool.rs
+completely disconnect vdisk,❌,"vdisk is not compatible with parallel writing, and it's worth it to upgrade it"

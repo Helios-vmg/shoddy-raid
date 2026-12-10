@@ -689,9 +689,9 @@ $('pool-details-btn').addEventListener('click', async () => {
     row('Superblocks (allocated / total)', response.getAllocatedSuperblocks() + ' / ' + response.getTotalSuperblocks());
     row('Logical superblock size', formatBytes(response.getLogicalSuperblockSize()));
 
-    const unusable = response.getUnusableSuperblockIdsList();
-    if (unusable.length > 0) {
-        row('Unusable superblocks (' + unusable.length + ')', unusable.join(', '));
+    const unusable = response.getUnusableSuperblocks();
+    if (unusable > 0) {
+        row('Unusable superblocks (retired)', String(unusable));
     } else {
         row('Unusable superblocks', 'none detected');
     }

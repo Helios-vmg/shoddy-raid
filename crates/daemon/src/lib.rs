@@ -489,46 +489,22 @@ impl PoolService for DaemonState {
             .collect();
 
         // Filesystem usage statistics from the pool DB.
-        let total_files: i64 = raid
-            .conn()
-            .query_row(
-                "SELECT COUNT(*) FROM fs WHERE is_dir = 0 AND file_id IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )
+        let tx = raid.conn().transaction()
+            .map_err(|e| Status::internal(format!("Failed to start DB transaction: {}", e)))?;
+
+        let total_files = libsraid::db::count_files_with_tx(&tx)
             .map_err(|e| Status::internal(format!("Failed to count files: {}", e)))?;
 
-        let stored_file_bytes: i64 = raid
-            .conn()
-            .query_row(
-                "SELECT COALESCE(SUM(size), 0) FROM physical_files",
-                [],
-                |row| row.get(0),
-            )
+        let stored_file_bytes = libsraid::db::sum_stored_bytes_with_tx(&tx)
             .map_err(|e| Status::internal(format!("Failed to sum file sizes: {}", e)))?;
 
-        let allocated_superblocks: i64 = raid
-            .conn()
-            .query_row(
-                "SELECT COUNT(DISTINCT id) FROM superblocks WHERE physical_file_id IS NOT NULL",
-                [],
-                |row| row.get(0),
-            )
+        let allocated_superblocks = libsraid::db::count_allocated_superblocks_with_tx(&tx)
             .map_err(|e| Status::internal(format!("Failed to count allocated superblocks: {}", e)))?;
 
-        let unusable_superblock_ids: Vec<u64> = {
-            let mut stmt = raid
-                .conn()
-                .prepare("SELECT id FROM superblocks WHERE read_errors > 0 ORDER BY id")
-                .map_err(|e| Status::internal(format!("Failed to query unusable superblocks: {}", e)))?;
-            stmt.query_map([], |row| row.get::<_, i64>(0))
-                .map_err(|e| Status::internal(format!("Failed to read unusable superblocks: {}", e)))?
-                .collect::<Result<Vec<_>, rusqlite::Error>>()
-                .map_err(|e| Status::internal(format!("Failed to collect unusable superblocks: {}", e)))?
-                .into_iter()
-                .map(|id| id as u64)
-                .collect()
-        };
+        let retired_superblocks = libsraid::db::count_retired_superblocks_with_tx(&tx)
+            .map_err(|e| Status::internal(format!("Failed to count retired superblocks: {}", e)))?;
+
+        drop(tx);
 
         let used_bytes = (allocated_superblocks as u64).saturating_mul(info.logical_superblock_size);
         let free_bytes = info.usable_pool_bytes.saturating_sub(used_bytes);
@@ -549,8 +525,7 @@ impl PoolService for DaemonState {
             allocated_superblocks: allocated_superblocks as u64,
             used_bytes,
             free_bytes,
-            unusable_superblocks: unusable_superblock_ids.len() as u64,
-            unusable_superblock_ids,
+            unusable_superblocks: retired_superblocks as u64,
         }))
     }
 

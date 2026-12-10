@@ -1676,8 +1676,7 @@ storedFileBytes: jspb.Message.getFieldWithDefault(msg, 12, 0),
 allocatedSuperblocks: jspb.Message.getFieldWithDefault(msg, 13, 0),
 usedBytes: jspb.Message.getFieldWithDefault(msg, 14, 0),
 freeBytes: jspb.Message.getFieldWithDefault(msg, 15, 0),
-unusableSuperblocks: jspb.Message.getFieldWithDefault(msg, 16, 0),
-unusableSuperblockIdsList: (f = jspb.Message.getRepeatedField(msg, 17)) == null ? undefined : f
+unusableSuperblocks: jspb.Message.getFieldWithDefault(msg, 16, 0)
   };
 
   if (includeInstance) {
@@ -1778,9 +1777,6 @@ proto.shoddyraid.InfoResult.deserializeBinaryFromReader = function(msg, reader) 
     case 16:
       var value = /** @type {number} */ (reader.readUint64());
       msg.setUnusableSuperblocks(value);
-      break;
-    case 17:
-      reader.readPackableUint64Into(msg.getUnusableSuperblockIdsList());
       break;
     default:
       reader.skipField();
@@ -1921,13 +1917,6 @@ proto.shoddyraid.InfoResult.serializeBinaryToWriter = function(message, writer) 
   if (f !== 0) {
     writer.writeUint64(
       16,
-      f
-    );
-  }
-  f = message.getUnusableSuperblockIdsList();
-  if (f.length > 0) {
-    writer.writePackedUint64(
-      17,
       f
     );
   }
@@ -2240,44 +2229,6 @@ proto.shoddyraid.InfoResult.prototype.getUnusableSuperblocks = function() {
 proto.shoddyraid.InfoResult.prototype.setUnusableSuperblocks = function(value) {
   return jspb.Message.setProto3IntField(this, 16, value);
 };
-
-
-/**
- * repeated uint64 unusable_superblock_ids = 17;
- * @return {!Array<number>}
- */
-proto.shoddyraid.InfoResult.prototype.getUnusableSuperblockIdsList = function() {
-  return /** @type {!Array<number>} */ (jspb.Message.getRepeatedField(this, 17));
-};
-
-
-/**
- * @param {!Array<number>} value
- * @return {!proto.shoddyraid.InfoResult} returns this
- */
-proto.shoddyraid.InfoResult.prototype.setUnusableSuperblockIdsList = function(value) {
-  return jspb.Message.setField(this, 17, value || []);
-};
-
-
-/**
- * @param {number} value
- * @param {number=} opt_index
- * @return {!proto.shoddyraid.InfoResult} returns this
- */
-proto.shoddyraid.InfoResult.prototype.addUnusableSuperblockIds = function(value, opt_index) {
-  return jspb.Message.addToRepeatedField(this, 17, value, opt_index);
-};
-
-
-/**
- * Clears the list making it empty but non-null.
- * @return {!proto.shoddyraid.InfoResult} returns this
- */
-proto.shoddyraid.InfoResult.prototype.clearUnusableSuperblockIdsList = function() {
-  return this.setUnusableSuperblockIdsList([]);
-};
-
 
 
 /**

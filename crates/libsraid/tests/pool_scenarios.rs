@@ -243,19 +243,73 @@ fn scenario_3_single_bit_flip_is_recoverable() {
     let offset = superblock_id * BLOCK_SIZE + (subblock_idx as u64) * SUBBLOCK_SIZE + 100;
     flip_bit_on_disk(&disk_paths[0], offset);
 
-    // Despite the corruption, every file must still read back intact.
-    verify_all_files(&mut raid, &files);
-
-    // A scrub should detect and repair the single-disk damage.
-    let result = raid.scrub(false).expect("scrub failed");
+    // Reading the target file must recover it intact AND self-heal: the damaged
+    // superblock's read_errors counter is bumped and its reconstructed data is
+    // relocated to a freshly allocated superblock (fresh parity + hashes).
+    let res = raid.read_file(Path::new(target_dst.as_str())).expect("read failed");
+    assert!(res.whole_file_hash_match, "recovered data must match the stored hash");
     assert!(
-        result.repairable_or_repaired_blocks >= 1,
-        "expected at least one repaired block, got {}",
-        result.repairable_or_repaired_blocks
+        res.unrecoverable_superblocks.is_empty(),
+        "single-disk damage is recoverable"
+    );
+    assert!(
+        res.reallocated_superblocks >= 1,
+        "expected the read to reallocate at least one recovered superblock, got {}",
+        res.reallocated_superblocks
     );
 
-    // After repair the target file must still match its (unchanged) pre-store hash.
+    // Every file must still read back intact.
     verify_all_files(&mut raid, &files);
+
+    // The self-healing read already relocated the damaged superblock (fresh
+    // parity + hashes written), so a scrub now finds nothing left to repair.
+    let result = raid.scrub(false).expect("scrub failed");
+    assert_eq!(
+        result.repairable_or_repaired_blocks, 0,
+        "the self-healing read should have already relocated the damaged superblock"
+    );
+
+    // After everything the target file must still match its (unchanged) pre-store hash.
+    verify_all_files(&mut raid, &files);
+}
+
+/// Scenario 3d: two superblocks of one file are each damaged on a single disk —
+/// both must be recovered AND reallocated to DISTINCT fresh superblocks. (A read
+/// that hands out the same free slot twice would overwrite the first move with
+/// the second, silently losing data.)
+#[test]
+fn scenario_3d_two_superblocks_recover_to_distinct_slots() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    // A file spanning at least two superblocks.
+    let src = dir.path().join("m1.bin");
+    generate_file(&src, 60, 2 * LOGICAL_SUPERBLOCK_SIZE + 1);
+
+    let (mut raid, _db_path, disk_paths) = create_pool(dir.path());
+    raid.add_file(&src, Path::new("store/m1"), false, 0).expect("failed to add file");
+
+    // Damage one subblock of each of the first two superblocks on disk 0.
+    let ids = raid.file_superblocks(Path::new("store/m1")).expect("failed to list superblocks");
+    assert!(ids.len() >= 2, "test file must span at least two superblocks");
+    let subblock_idx: u64 = 5;
+    for sb_id in &ids[..2] {
+        flip_bit_on_disk(&disk_paths[0], sb_id * BLOCK_SIZE + subblock_idx * SUBBLOCK_SIZE + 100);
+    }
+
+    // The read must recover the file intact and reallocate BOTH damaged
+    // superblocks to distinct fresh slots.
+    let res = raid.read_file(Path::new("store/m1")).expect("read failed");
+    assert!(res.whole_file_hash_match, "recovered data must match the stored hash");
+    assert!(res.unrecoverable_superblocks.is_empty(), "single-disk damage is recoverable");
+    assert_eq!(
+        res.reallocated_superblocks, 2,
+        "both damaged superblocks must be reallocated to distinct slots"
+    );
+
+    // A follow-up read sees no damage left and still returns the intact file.
+    let again = raid.read_file(Path::new("store/m1")).expect("re-read failed");
+    assert!(again.whole_file_hash_match, "file must stay intact after reallocation");
+    assert_eq!(again.reallocated_superblocks, 0, "no recoverable damage should remain");
 }
 
 /// Scenario 3b: the same logical subblock is corrupted on two different disks;

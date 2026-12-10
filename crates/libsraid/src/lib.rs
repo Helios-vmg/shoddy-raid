@@ -8,6 +8,7 @@ mod sys;
 mod utils;
 
 use anyhow::{Context, Result};
+use rand::seq::SliceRandom;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -21,6 +22,12 @@ pub const HASH_SIZE: u64 = 4 * 1024; // 4 KiB
 pub const SUBBLOCK_SIZE: u64 = 4 * 1024; // 4 KiB
 pub const SUBBLOCKS_PER_BLOCK: usize = 128;
 pub const HASH_BYTES: usize = 32;
+
+/// Maximum amount of reconstructed superblock data retained for reallocation
+/// during a single read. Beyond this cap only the superblock IDs are kept (to
+/// bump their `read_errors` counter); those superblocks stay in place and must
+/// be re-read later to be moved.
+const RECOVERY_RETENTION_CAP: usize = 256 * 1024 * 1024; // 256 MiB
 
 /// Represents disk information
 #[derive(Debug, Clone)]
@@ -48,6 +55,11 @@ pub struct ScrubResult {
 /// Unrecoverable vertical supersubblocks (VSSBs) are zeroed out in `data`.
 /// If the file's `all_or_nothing` config is set, the read aborts early on the
 /// first unrecoverable VSSB and the file is deleted from the database.
+///
+/// Recoverably-damaged superblocks (reconstructed via parity) are repaired as a
+/// side effect: their `read_errors` counter is bumped and their data is moved
+/// to a freshly allocated superblock, up to a 256 MiB retention cap per read;
+/// see `reallocated_superblocks` / `pending_recovery_superblocks`.
 #[derive(Debug)]
 pub struct ReadResult {
     /// The recovered data. Unrecoverable VSSB regions are zeroed out.
@@ -61,6 +73,14 @@ pub struct ReadResult {
     /// Whether the read was aborted early and the file deleted from the
     /// database (only possible when the file's `all_or_nothing` config is set).
     pub aborted_and_deleted: bool,
+    /// Number of recoverably-damaged superblocks whose reconstructed data was
+    /// moved to a freshly allocated superblock during this read.
+    pub reallocated_superblocks: u64,
+    /// Number of recoverably-damaged superblocks that were NOT reallocated
+    /// (256 MiB retention cap or insufficient free space). They remain in
+    /// place with their `read_errors` counter bumped and will be retried on a
+    /// later read.
+    pub pending_recovery_superblocks: u64,
 }
 
 /// Result of an info operation
@@ -376,6 +396,13 @@ impl LibSRaid {
     /// superblocks have been read, the whole-file hash is validated against the
     /// database record; a mismatch is reported as a status field, not an error.
     ///
+    /// Recoverable damage is repaired on the fly: each affected superblock's
+    /// `read_errors` counter is incremented and its reconstructed data is moved
+    /// to a freshly allocated superblock (shuffled order; reallocation stops if
+    /// free space runs out, or once 256 MiB of recovered data has been
+    /// retained). Superblocks that could not be moved stay in place and are
+    /// retried on a later read.
+    ///
     /// If the file's `all_or_nothing` config is set, the read aborts early on
     /// the first unrecoverable VSSB and the file is deleted from the database.
     pub fn read_file(&mut self, destination: &Path) -> Result<ReadResult> {
@@ -439,13 +466,16 @@ impl LibSRaid {
         let mut disk_files = db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)?;
 
         // Read the file's logical byte range from its superblock stream, with
-        // per-subblock validation and parity reconstruction.
+        // per-subblock validation and parity reconstruction. Recoverable damage
+        // is accumulated in `recovery` for reallocation after the read.
+        let mut recovery = RecoveryState::new();
         let (out, damaged_regions) = read_logical_range(
             &mut disk_files,
             &geom,
             &superblock_ids,
             range_start,
             file_size as usize,
+            &mut recovery,
         )?;
 
         // Only damage that intersects THIS file's slice [range_start, end) is a
@@ -466,6 +496,16 @@ impl LibSRaid {
             }
         }
 
+        // Recoverable damage: bump the read_errors counter on every affected
+        // superblock and move the retained reconstructed data to freshly
+        // allocated superblocks so the damaged copies no longer hold file data.
+        let (total_recoverable, reallocated_superblocks) = relocate_recovered_superblocks(
+            &mut self.conn,
+            &mut disk_files,
+            &geom,
+            recovery,
+        )?;
+
         // Validate the whole-file hash against the database record. A mismatch is
         // reported as a status field, not an error: the recovered data is still
         // returned so a higher level can decide what to do.
@@ -484,6 +524,8 @@ impl LibSRaid {
             unrecoverable_superblocks,
             whole_file_hash_match,
             aborted_and_deleted,
+            reallocated_superblocks,
+            pending_recovery_superblocks: total_recoverable.saturating_sub(reallocated_superblocks),
         })
     }
 
@@ -703,6 +745,140 @@ impl LibSRaid {
     }
 }
 
+/// A superblock whose data was recovered via parity reconstruction during a
+/// read and is pending reallocation to a freshly allocated superblock.
+struct RecoveredSuperblock {
+    /// The damaged superblock ID currently holding this data.
+    superblock_id: u64,
+    /// The full reconstructed logical stream, ready to be written as-is.
+    data: Vec<u8>,
+}
+
+/// Accumulates recoverable read errors during a single `read_logical_range`
+/// pass. At most `RECOVERY_RETENTION_CAP` bytes of reconstructed data are
+/// retained for reallocation; beyond the cap only the superblock IDs are
+/// recorded (to bump their `read_errors` counter) and those superblocks must
+/// be re-read later to be moved.
+struct RecoveryState {
+    /// Recovered superblocks retained for reallocation (capped by budget).
+    recovered: Vec<RecoveredSuperblock>,
+    /// Bytes of reconstructed data currently retained.
+    bytes_retained: usize,
+    /// IDs of every recoverably-damaged superblock seen in this pass, whether
+    /// or not its data was retained — used to bump `read_errors`.
+    error_superblock_ids: Vec<u64>,
+}
+
+impl RecoveryState {
+    fn new() -> Self {
+        Self {
+            recovered: Vec::new(),
+            bytes_retained: 0,
+            error_superblock_ids: Vec::new(),
+        }
+    }
+
+    /// Records one recoverably-damaged superblock. Its data is retained only
+    /// while the retention budget allows; otherwise it is counted but left in
+    /// place for a later read to retry.
+    fn record(&mut self, superblock_id: u64, stream: Vec<u8>) {
+        self.error_superblock_ids.push(superblock_id);
+        if self.bytes_retained + stream.len() <= RECOVERY_RETENTION_CAP {
+            self.bytes_retained += stream.len();
+            self.recovered.push(RecoveredSuperblock {
+                superblock_id,
+                data: stream,
+            });
+        }
+    }
+}
+
+/// Bumps the `read_errors` counter on every recoverably-damaged superblock and
+/// moves the retained reconstructed data to freshly allocated superblocks so
+/// the damaged copies no longer hold file data. Free space may not cover
+/// everything — in that case the list is shuffled (there is no basis for
+/// preferring one over another) and reallocation runs until space runs out;
+/// the remainder stays put, still counted, and will be retried on a later read.
+///
+/// Returns `(total_recoverable, reallocated_superblocks)`.
+fn relocate_recovered_superblocks(
+    conn: &mut Connection,
+    disk_files: &mut [crate::device::BoxDevice],
+    geom: &PoolGeometry,
+    recovery: RecoveryState,
+) -> Result<(u64, u64)> {
+    let total_recoverable = recovery.error_superblock_ids.len() as u64;
+
+    if recovery.error_superblock_ids.is_empty() {
+        return Ok((total_recoverable, 0));
+    }
+
+    let tx = conn.transaction()?;
+
+    // Record the read error on every recoverably-damaged superblock.
+    for sb_id in &recovery.error_superblock_ids {
+        tx.execute(
+            "UPDATE superblocks SET read_errors = read_errors + 1 WHERE id = ?1",
+            (*sb_id as i64,),
+        )?;
+    }
+
+    // Shuffle so that, when free space is insufficient to move every recovered
+    // superblock, which ones get moved is not biased by the order they were read.
+    let mut entries = recovery.recovered;
+    entries.shuffle(&mut rand::thread_rng());
+
+    // Allocate free superblocks for the recovered ones; stop when the pool
+    // runs out of space (the remainder stays where it is and will be retried
+    // on a later read). One batched query returns distinct slots — allocating
+    // one at a time would hand back the same first free ID every pass, since
+    // nothing marks a slot taken until the reassignment below.
+    let free_count = db::count_free_superblocks_with_tx(&tx)?;
+
+    if free_count < 1{
+        tx.commit()?;
+        return Ok((total_recoverable, 0));
+    }
+
+    let take = std::cmp::min(free_count, entries.len() as i64);
+    let moves: Vec<(u64, u64, Vec<u8>)> = entries
+        .into_iter()
+        .zip(db::get_free_superblocks_with_tx(&tx, take)?)
+        .map(|(entry, new_id)| (entry.superblock_id, new_id, entry.data))
+        .collect::<Vec<_>>();
+
+    // Write each reconstructed stream to its new home. write_superblock_to_disks
+    // recomputes parity and per-subblock hashes for the fresh slots.
+    let mut assignments: Vec<(u64, u64)> = Vec::with_capacity(moves.len());
+    for (old_id, new_id, data) in moves.into_iter() {
+        crate::disk::write_superblock_to_disks(new_id, data, geom, disk_files)?;
+        assignments.push((old_id, new_id));
+    }
+
+    // Point the file's superblock list at the fresh slots and free the damaged
+    // ones.
+    for (old_id, new_id) in assignments.iter() {
+        let (pf_id, order): (Option<i64>, Option<i64>) = tx.query_row(
+            "SELECT physical_file_id, file_order FROM superblocks WHERE id = ?1",
+            (*old_id as i64,),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        tx.execute(
+            "UPDATE superblocks SET physical_file_id = ?1, file_order = ?2 WHERE id = ?3",
+            (pf_id, order, *new_id as i64),
+        )?;
+        tx.execute(
+            "UPDATE superblocks SET physical_file_id = NULL, file_order = NULL WHERE id = ?1",
+            (*old_id as i64,),
+        )?;
+    }
+
+    let reallocated_superblocks = assignments.len() as u64;
+    tx.commit()?;
+    Ok((total_recoverable, reallocated_superblocks))
+}
+
 /// Reads a logical byte range from a physical file's superblock stream with
 /// per-subblock validation and parity reconstruction (design doc read procedure).
 /// Returns the assembled bytes for `[start, start+len)` and a list of damaged
@@ -713,6 +889,7 @@ fn read_logical_range(
     superblock_ids: &[u64],
     start: u64,
     len: usize,
+    recovery: &mut RecoveryState,
 ) -> Result<(Vec<u8>, Vec<(usize, u64)>)> {
     if len == 0 || superblock_ids.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -746,6 +923,7 @@ fn read_logical_range(
         // Reconstruct the logical stream for this superblock (horizontal layout).
         let num_data_disks = geom.num_disks - 1;
         let mut sb_stream: Vec<u8> = Vec::with_capacity(logical_sb as usize);
+        let mut recovered_any = false;
 
         for g in 0..(num_data_disks * SUBBLOCKS_PER_BLOCK) {
             let primary_disk = g / SUBBLOCKS_PER_BLOCK;
@@ -800,6 +978,15 @@ fn read_logical_range(
                 }
             }
             sb_stream.extend_from_slice(&corrected);
+            recovered_any = true;
+        }
+
+        // This superblock had at least one subblock reconstructed from parity.
+        // Record the read error and retain its full logical stream so the
+        // caller can move it to a freshly allocated superblock (subject to the
+        // retention cap).
+        if recovered_any {
+            recovery.record(superblock_id, sb_stream.clone());
         }
 
         // Extract the portion of this superblock that falls within [start, end).
