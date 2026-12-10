@@ -161,6 +161,12 @@ pub fn spawn_worker(
                                         data: vec![], r#final: true, unrecoverable_superblocks: vec![],
                                         whole_file_hash_match: false, aborted_and_deleted: false,
                                     });
+                                    // All-or-nothing abort: the partial bytes must not be
+                                    // kept — remove whatever was written so far. The pool
+                                    // DB record stays; data deletion is a user action.
+                                    if fs.aborted_and_deleted {
+                                        let _ = std::fs::remove_file(&save_to);
+                                    }
                                     let msg = format!(
                                         "hash_match={} unrecoverable={} aborted={}",
                                         fs.whole_file_hash_match, fs.unrecoverable_superblocks.len(), fs.aborted_and_deleted

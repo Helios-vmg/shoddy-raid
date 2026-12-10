@@ -241,34 +241,39 @@ fn main() -> Result<()> {
 
             let mut raid = LibSRaid::open(&db_path)
                 .with_context(|| format!("Failed to open pool at {db_path:?}"))?;
+
+            // Stream the recovered data straight into the output file, chunk by
+            // chunk — the whole file never needs to fit in memory. Unrecoverable
+            // VSSB regions arrive zeroed out. We never ever delete data
+            // automatically: when the read aborts early (all_or_nothing config
+            // set), the output file must be gone — whatever partial bytes were
+            // written are removed and nothing more is delivered. The pool DB
+            // record stays; data deletion is a user action.
+            let mut out_file = std::fs::File::create(&out)
+                .with_context(|| format!("Failed to create output file {:?}", out))?;
+            let mut bytes_written: u64 = 0;
             let result = raid
-                .read_file(&dst_path)
+                .read_file_stream(&dst_path, |chunk| {
+                    out_file
+                        .write_all(chunk)
+                        .with_context(|| "Failed to write recovered data to output file")?;
+                    bytes_written += chunk.len() as u64;
+                    Ok(())
+                })
                 .context("Failed to read file from pool")?;
 
-            // Write the recovered data to the local output file. Unrecoverable
-            // VSSB regions are zeroed out in the data. We never ever delete data
-            // automatically: when the read aborted early (all_or_nothing config
-            // set), the output file must be gone — the recovered data is NOT
-            // delivered. The pool DB record stays; data deletion is a user action.
             if result.aborted_and_deleted {
-                // The output file must be gone: remove any existing output file
-                // and do not create/write the recovered data.
-                if out.exists() {
-                    std::fs::remove_file(&out)
-                        .with_context(|| format!("Failed to remove aborted output file {:?}", out))?;
-                }
+                // The output file must be gone: remove whatever partial data was
+                // written before the abort.
+                drop(out_file);
+                std::fs::remove_file(&out)
+                    .with_context(|| format!("Failed to remove aborted output file {:?}", out))?;
                 println!("  WARNING:      Read aborted early (all_or_nothing config set); output file gone, data not delivered");
             } else {
-                let mut out_file = std::fs::File::create(&out)
-                    .with_context(|| format!("Failed to create output file {:?}", out))?;
-                out_file
-                    .write_all(&result.data)
-                    .context("Failed to write recovered data to output file")?;
-
                 println!("Read completed:");
                 println!(
                     "  Recovered bytes: {}",
-                    utils::format_bytes(result.data.len() as u64)
+                    utils::format_bytes(bytes_written)
                 );
                 println!(
                     "  Unrecoverable superblocks: {}",

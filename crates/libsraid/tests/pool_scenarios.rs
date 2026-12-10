@@ -827,3 +827,141 @@ fn deleting_virtual_files_frees_container_only_when_last_member_goes() {
         .expect("count free sb");
     assert!(free_after > free_before, "container superblocks must be released back to the pool");
 }
+
+/// Streaming read: chunks emitted through `read_file_stream` reassemble into
+/// exactly the same bytes and status as the in-memory `read_file`, and no more
+/// than one logical superblock of data is ever handed out at a time.
+#[test]
+fn streaming_read_reassembles_identical_to_in_memory_read() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    // A multi-superblock file so several chunks are emitted.
+    let src = dir.path().join("stream.bin");
+    generate_file(&src, 900, 3 * 1024 * 1024 + 777);
+
+    let (mut raid, _db_path, _disks) = create_pool(dir.path());
+    raid.add_file(&src, Path::new("store/stream"), false, 0).expect("failed to add file");
+
+    // In-memory reference read.
+    let reference = raid.read_file(Path::new("store/stream")).expect("in-memory read failed");
+    assert!(reference.whole_file_hash_match);
+
+    // Streaming read: collect the chunks and check their size bound.
+    let mut streamed: Vec<u8> = Vec::new();
+    let mut max_chunk: usize = 0;
+    let result = raid
+        .read_file_stream(Path::new("store/stream"), |chunk| {
+            assert!(
+                chunk.len() <= LOGICAL_SUPERBLOCK_SIZE as usize,
+                "a single emitted chunk must not exceed one logical superblock"
+            );
+            max_chunk = std::cmp::max(max_chunk, chunk.len());
+            streamed.extend_from_slice(chunk);
+            Ok(())
+        })
+        .expect("streaming read failed");
+
+    assert_eq!(streamed, reference.data, "streamed bytes must equal the in-memory read");
+    assert!(result.data.is_empty(), "read_file_stream must not retain file data");
+    assert!(result.whole_file_hash_match, "incremental hash must match the stored record");
+    assert_eq!(max_chunk, LOGICAL_SUPERBLOCK_SIZE as usize, "full superblocks should be emitted whole");
+}
+
+/// Streaming read with all_or_nothing set: the read stops at the first
+/// unrecoverable VSSB inside the file — fewer bytes are emitted than the file
+/// size, and `aborted_and_deleted` is reported. The pool DB record stays.
+#[test]
+fn streaming_read_all_or_nothing_stops_at_first_unrecoverable() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    // Multi-superblock AON file: damage in the FIRST superblock must stop the
+    // read before later (intact) superblocks are emitted.
+    let src = dir.path().join("aon_stream.bin");
+    generate_file(&src, 901, 3 * 1024 * 1024 + 55);
+
+    let (mut raid, _db_path, disk_paths) = create_pool(dir.path());
+    raid.add_file(&src, Path::new("store/aon_stream"), false, 1).expect("failed to add AON file");
+
+    let superblock_id = raid
+        .file_superblocks(Path::new("store/aon_stream"))
+        .expect("failed to list superblocks")[0];
+
+    // Make the VSSB at logical subblock 5 unrecoverable (two data disks).
+    let offset = superblock_id * BLOCK_SIZE + 5 * SUBBLOCK_SIZE as u64 + 200;
+    flip_bit_on_disk(&disk_paths[0], offset);
+    flip_bit_on_disk(&disk_paths[1], offset);
+
+    let mut emitted: usize = 0;
+    let result = raid
+        .read_file_stream(Path::new("store/aon_stream"), |chunk| {
+            emitted += chunk.len();
+            Ok(())
+        })
+        .expect("streaming read should return status even when aborted");
+
+    assert!(result.aborted_and_deleted, "AON abort must be reported");
+    assert!(
+        result.unrecoverable_superblocks.contains(&superblock_id),
+        "expected superblock {} in unrecoverable list",
+        superblock_id
+    );
+    // The read stopped at the first damaged superblock: nothing from it or
+    // after was emitted (the damage is inside its first subblock region).
+    assert!(
+        emitted < 3 * 1024 * 1024 + 55,
+        "aborted AON read must not emit the whole file (emitted {} bytes)",
+        emitted
+    );
+
+    // The pool DB record stays — data deletion is a user action.
+    assert!(db_file_exists(&mut raid, Path::new("store/aon_stream")));
+}
+
+/// Streaming read repairs recoverable damage inline: a single-subblock
+/// corruption in the SECOND superblock of a multi-superblock file is
+/// reconstructed from parity and reallocated to a fresh slot DURING the read —
+/// before the later superblocks are emitted. The data still comes out intact.
+#[test]
+fn streaming_read_reallocates_damaged_superblock_inline() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+
+    // Multi-superblock file so the damaged one is not the last in the stream.
+    let src = dir.path().join("inline.bin");
+    generate_file(&src, 902, 4 * 1024 * 1024u64); // ~3 superblocks
+
+    let (mut raid, _db_path, disk_paths) = create_pool(dir.path());
+    raid.add_file(&src, Path::new("store/inline"), false, 0).expect("failed to add file");
+
+    let before: Vec<u64> = raid.file_superblocks(Path::new("store/inline")).expect("list superblocks");
+    assert!(before.len() >= 2, "test needs a multi-superblock file");
+    let victim = before[1]; // second superblock in the stream
+
+    // Single bit flip on one data disk: recoverable via parity.
+    let offset = victim * BLOCK_SIZE + 7 * SUBBLOCK_SIZE as u64 + 300;
+    flip_bit_on_disk(&disk_paths[0], offset);
+
+    let mut streamed: Vec<u8> = Vec::new();
+    let result = raid
+        .read_file_stream(Path::new("store/inline"), |chunk| {
+            streamed.extend_from_slice(chunk);
+            Ok(())
+        })
+        .expect("streaming read failed");
+
+    assert!(result.whole_file_hash_match, "reconstructed data must hash-match the stored record");
+    assert_eq!(streamed.len(), 4 * 1024 * 1024, "full file must be delivered despite inline repair");
+    assert!(
+        result.reallocated_superblocks >= 1,
+        "the damaged superblock must have been reallocated during the read"
+    );
+
+    // The file's superblock list now points at a fresh slot instead of the victim.
+    let after: Vec<u64> = raid.file_superblocks(Path::new("store/inline")).expect("list superblocks");
+    assert_eq!(after.len(), before.len(), "superblock count must be unchanged");
+    assert!(!after.contains(&victim), "damaged superblock must no longer belong to the file");
+
+    // A later read of the same file is clean: no further recovery needed.
+    let again = raid.read_file(Path::new("store/inline")).expect("re-read failed");
+    assert!(again.whole_file_hash_match);
+    assert_eq!(again.reallocated_superblocks, 0, "no damage should remain after inline repair");
+}

@@ -423,8 +423,11 @@ async function downloadFile(pathComponents, displayName) {
         });
 
         stream.on('end', () => {
-            // Save the recovered bytes to disk before showing the report.
-            if (totalBytes > 0) {
+            // All-or-nothing abort: the partial bytes must not be saved — discard
+            // them and just report the status. The pool DB record stays; data
+            // deletion is a user action.
+            const aborted = !!(finalStatus && finalStatus.getAbortedAndDeleted());
+            if (!aborted && totalBytes > 0) {
                 const blob = new Blob(chunks, { type: 'application/octet-stream' });
                 saveBlob(blob, displayName);
             }

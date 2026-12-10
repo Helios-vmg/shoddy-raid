@@ -668,41 +668,55 @@ impl PoolService for DaemonState {
         let path_components: Vec<&str> = req.path_components.iter().map(|s| s.as_str()).collect();
         let dst_path = path_from_components(&path_components);
 
-        let mut raid = self.raid.lock().await;
-        let result = raid
-            .read_file(&dst_path)
-            .map_err(|e| Status::internal(format!("Failed to read file from pool: {}", e)))?;
-
-        // Stream 1 MiB max contiguous data chunks, then final status message.
+        // Stream the file out superblock by superblock: the pool read runs on a
+        // blocking worker and hands each reconstructed chunk straight into the
+        // channel, so the whole file never sits in RAM at once. Backpressure is
+        // natural — `blocking_send` waits for channel capacity as the client
+        // drains the stream.
         let (tx, rx) = mpsc::channel(32);
+        let status_tx = tx.clone();
+        let raid = Arc::clone(&self.raid);
         tokio::spawn(async move {
-            const CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB
-            let data = &result.data;
-            let mut offset = 0usize;
-            while offset < data.len() {
-                let end = std::cmp::min(offset + CHUNK_SIZE, data.len());
-                let chunk = data[offset..end].to_vec();
-                let msg = pb::ReadFileChunk {
-                    data: chunk,
-                    r#final: false,
-                    unrecoverable_superblocks: vec![],
-                    whole_file_hash_match: false,
-                    aborted_and_deleted: false,
-                };
-                if tx.send(Ok(msg)).await.is_err() {
-                    break;
+            let outcome = tokio::task::spawn_blocking(move || {
+                let mut raid = raid.blocking_lock();
+                raid.read_file_stream(&dst_path, |chunk| -> anyhow::Result<()> {
+                    status_tx.blocking_send(Ok(pb::ReadFileChunk {
+                        data: chunk.to_vec(),
+                        r#final: false,
+                        unrecoverable_superblocks: vec![],
+                        whole_file_hash_match: false,
+                        aborted_and_deleted: false,
+                    }))
+                    .map_err(|e| anyhow::anyhow!("client disconnected: {}", e))?;
+                    Ok(())
+                })
+            })
+            .await;
+
+            match outcome {
+                Ok(Ok(result)) => {
+                    // Final chunk carries the status fields.
+                    let final_msg = pb::ReadFileChunk {
+                        data: vec![],
+                        r#final: true,
+                        unrecoverable_superblocks: result.unrecoverable_superblocks,
+                        whole_file_hash_match: result.whole_file_hash_match,
+                        aborted_and_deleted: result.aborted_and_deleted,
+                    };
+                    let _ = tx.send(Ok(final_msg)).await;
                 }
-                offset = end;
+                Ok(Err(e)) => {
+                    // The read failed (or the client went away mid-stream).
+                    let _ = tx
+                        .send(Err(Status::internal(format!("Failed to read file from pool: {}", e))))
+                        .await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(Status::internal(format!("Read task failed: {}", e))))
+                        .await;
+                }
             }
-            // Final chunk carries the status fields.
-            let final_msg = pb::ReadFileChunk {
-                data: vec![],
-                r#final: true,
-                unrecoverable_superblocks: result.unrecoverable_superblocks,
-                whole_file_hash_match: result.whole_file_hash_match,
-                aborted_and_deleted: result.aborted_and_deleted,
-            };
-            let _ = tx.send(Ok(final_msg)).await;
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -931,9 +945,10 @@ impl PoolService for DaemonState {
 
         // Perform the read to get status fields (whole_file_hash_match,
         // unrecoverable_superblocks, aborted_and_deleted). The data is NOT
-        // delivered — this is a metadata-only query.
+        // delivered — this is a metadata-only query — so chunks are discarded
+        // as they are produced instead of being accumulated in memory.
         let result = raid
-            .read_file(&dst_path)
+            .read_file_stream(&dst_path, |_chunk| Ok(()))
             .map_err(|e| Status::internal(format!("Failed to read file for status: {}", e)))?;
 
         Ok(Response::new(pb::ReadFileStatusResponse {
