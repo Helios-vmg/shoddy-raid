@@ -281,6 +281,23 @@ pub fn spawn_worker(
                                 }).ok();
                             }
                             Err(e) => {
+                                // The upload failed (e.g. a local file couldn't
+                                // be read because it's locked). Release the
+                                // daemon's reservation so the reserved
+                                // superblocks/paths are freed for subsequent
+                                // uploads. This is essential when the reader
+                                // thread failed on the FIRST file: the stream
+                                // is empty, so the daemon never learned the
+                                // session_id and could not release it itself —
+                                // without this the reservation leaks and every
+                                // later upload fails with "insufficient space"
+                                // until the daemon restarts. AbortUpload is
+                                // idempotent, so it's safe even when the daemon
+                                // already released the session on its own error
+                                // path.
+                                let _ = c.pool().abort_upload(with_session(pb::AbortUploadRequest {
+                                    session_id: session_id.clone(),
+                                }, &tok)).await;
                                 evt_tx.send(Event::WriteFileErr { message: e.to_string() }).ok();
                             }
                         }

@@ -1053,21 +1053,18 @@ impl PoolService for DaemonState {
             + if virtual_total > 0 { virtual_total.div_ceil(logical_superblock_size) } else { 0 };
 
         // Pick free IDs from the DB, excluding those already reserved by other
-        // active sessions.
-        let free_ids = libsraid::db::get_free_superblocks_with_tx(&tx, total_superblocks as i64)
+        // active sessions. The exclusion is applied DURING selection (not as a
+        // post-filter over a LIMITed window), so a reserved superblock only
+        // removes itself from contention — it cannot poison the whole selection
+        // by occupying the lowest IDs.
+        let free_ids = libsraid::db::get_free_superblocks_except_with_tx(&tx, total_superblocks as i64, &uploads.reserved_sb_ids)
             .map_err(|e| Status::resource_exhausted(format!("Not enough free superblocks: {}", e)))?;
-        let available = free_ids.iter().filter(|id| !uploads.reserved_sb_ids.contains(id)).count();
-        if available < total_superblocks as usize {
-            return Err(Status::resource_exhausted(
-                "Not enough free superblocks (some are reserved by other active uploads)",
-            ));
-        }
 
         // Assign the reserved superblocks: physical entries in declaration
         // order, then the container's share. Virtual entries keep empty
         // superblock_ids — they address their slice via virtual_offset within
         // the shared container stream.
-        let mut sb_iter = free_ids.iter().filter(|id| !uploads.reserved_sb_ids.contains(id));
+        let mut sb_iter = free_ids.iter();
         for entry in &mut entries {
             if entry.is_virtual {
                 continue;

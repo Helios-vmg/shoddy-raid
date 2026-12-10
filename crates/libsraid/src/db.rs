@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, Transaction};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[allow(dead_code)]
@@ -37,6 +38,48 @@ pub fn get_free_superblocks_with_tx(tx: &Transaction, required: i64) -> Result<V
 
     for superblock_id in superblock_iter {
         superblock_ids.push(superblock_id?);
+    }
+
+    let available = superblock_ids.len() as i64;
+    if available < required {
+        return Err(anyhow::anyhow!(
+            "Not enough free superblocks. Required: {}, Available: {}",
+            required,
+            available
+        ));
+    }
+
+    Ok(superblock_ids)
+}
+
+/// Returns the IDs of free superblocks, skipping any whose ID is present in
+/// `excluded`. Unlike [`get_free_superblocks_with_tx`], the SELECT has no
+/// LIMIT: it returns every free superblock (ordered by `read_errors`, then
+/// `id`) and the excluded set is applied progressively as the rows are read,
+/// so a reserved superblock only removes itself from contention rather than
+/// poisoning the whole selection (which would happen if the lowest IDs were
+/// reserved and then filtered out after a LIMIT). Returns an error if fewer
+/// than `required` non-excluded free superblocks exist.
+pub fn get_free_superblocks_except_with_tx(
+    tx: &Transaction,
+    required: i64,
+    excluded: &HashSet<u64>,
+) -> Result<Vec<u64>> {
+    let mut superblock_ids = Vec::with_capacity(required as usize);
+    let mut stmt = tx.prepare(
+        "SELECT id FROM superblocks WHERE physical_file_id IS NULL AND read_errors < ?1 ORDER BY read_errors ASC, id ASC",
+    )?;
+    let superblock_iter = stmt.query_map((MAX_READ_ERRORS,), |row| row.get(0))?;
+
+    for superblock_id in superblock_iter {
+        let id = superblock_id?;
+        if excluded.contains(&id) {
+            continue;
+        }
+        superblock_ids.push(id);
+        if superblock_ids.len() as i64 >= required {
+            break;
+        }
     }
 
     let available = superblock_ids.len() as i64;
