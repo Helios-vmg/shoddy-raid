@@ -53,6 +53,8 @@ pub struct App {
     pub new_folder_name: String,
     // Upload
     pub upload: UploadState,
+    // Download (live progress while a ReadFile stream is in flight)
+    pub download: DownloadState,
     /// Dropped files/directories awaiting confirmation (browser view only).
     pub pending_drop: Option<PendingDrop>,
     /// Directory path staged for recursive deletion, awaiting user
@@ -125,6 +127,27 @@ impl UploadState {
     }
 }
 
+/// Live state of the in-flight download (browser view). `total_bytes` is the
+/// file size from the directory listing; `bytes_read` tracks the ReadFile
+/// stream as chunks arrive. Cleared on completion or error.
+pub struct DownloadState {
+    pub active: bool,
+    pub path: Vec<String>,
+    pub total_bytes: u64,
+    pub bytes_read: u64,
+}
+
+impl DownloadState {
+    pub fn idle() -> Self {
+        DownloadState {
+            active: false,
+            path: Vec::new(),
+            total_bytes: 0,
+            bytes_read: 0,
+        }
+    }
+}
+
 /// A batch of files/directories dropped from the OS file manager, staged for
 /// user confirmation before a single atomic upload is started (see the
 /// confirmation dialog in `ui`). Nothing is sent to the daemon until the user
@@ -174,6 +197,7 @@ impl App {
             show_new_folder: false,
             new_folder_name: String::new(),
             upload: UploadState::idle(),
+            download: DownloadState::idle(),
             pending_drop: None,
             pending_delete_dir: None,
             pending_delete_file: None,
@@ -238,6 +262,7 @@ impl App {
         match evt {
             Event::WriteFileOk { committed, .. } => *committed,
             Event::UploadProgress { .. } => false,
+            Event::DownloadProgress { .. } => false,
             _ => true,
         }
     }
@@ -292,10 +317,21 @@ impl App {
                     self.entries = entries;
                 }
                 Event::ListDirErr { message } => self.status = format!("List error: {}", message),
+                // Live progress from the worker's ReadFile stream loop. The
+                // value is absolute for this file, so assign (not accumulate).
+                Event::DownloadProgress { bytes_read } => {
+                    if self.download.active {
+                        self.download.bytes_read = bytes_read;
+                    }
+                }
                 Event::DownloadOk { path, message } => {
+                    self.download = DownloadState::idle();
                     self.status = format!("Downloaded {}: {}", path.join("/"), message);
                 }
-                Event::DownloadErr { message } => self.status = format!("Download error: {}", message),
+                Event::DownloadErr { message } => {
+                    self.download = DownloadState::idle();
+                    self.status = format!("Download error: {}", message);
+                }
                 Event::BeginUploadOk { session_id, committed, files_committed, stored_bytes, write_order, .. } => {
                     if committed {
                         self.upload.active = false;

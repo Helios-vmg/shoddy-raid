@@ -81,6 +81,10 @@ pub enum Event {
     InfoErr { message: String },
     ListDirOk { path: Vec<String>, entries: Vec<pb::ListDirectoryEntry> },
     ListDirErr { message: String },
+    /// Live download progress: cumulative bytes received so far for this
+    /// file. Emitted per chunk by the worker's ReadFile stream loop, so a
+    /// large file updates the bar continuously instead of only at completion.
+    DownloadProgress { bytes_read: u64 },
     DownloadOk { path: Vec<String>, message: String },
     DownloadErr { message: String },
     BeginUploadOk {

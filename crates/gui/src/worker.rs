@@ -138,15 +138,22 @@ pub fn spawn_worker(
                                 let mut out = std::fs::File::create(&save_to).ok();
                                 let mut final_status: Option<pb::ReadFileChunk> = None;
                                 let mut ok = true;
+                                // Cumulative bytes received, reported to the UI
+                                // after every chunk so a large file shows live
+                                // progress instead of nothing until completion.
+                                let mut bytes_read: u64 = 0;
                                 loop {
                                     let msg = stream.message().await;
                                     match msg {
                                         Ok(Some(c)) => {
+                                            let len = c.data.len() as u64;
                                             if c.r#final {
                                                 final_status = Some(c);
                                             } else if let Some(f) = out.as_mut() {
                                                 f.write_all(&c.data).ok();
                                             }
+                                            bytes_read += len;
+                                            evt_tx.send(Event::DownloadProgress { bytes_read }).ok();
                                         }
                                         Ok(None) => break,
                                         Err(e) => {

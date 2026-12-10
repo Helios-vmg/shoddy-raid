@@ -2,7 +2,7 @@
 //! All UI state lives in `App` (see `app`); this module only renders it and
 //! translates widget interactions into `Command`s.
 
-use crate::app::{App, PendingDrop, View};
+use crate::app::{App, DownloadState, PendingDrop, View};
 use crate::config;
 use crate::messages::{Command, UploadEntry};
 use eframe::egui;
@@ -432,6 +432,21 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
         }
     }
 
+    // Download status. While a ReadFile stream is in flight we show live
+    // progress (bytes received vs the file size from the listing) so large
+    // files don't look frozen.
+    if app.download.active {
+        let total = app.download.total_bytes.max(1);
+        let fraction = (app.download.bytes_read as f32 / total as f32).clamp(0.0, 1.0);
+        ui.add(egui::ProgressBar::new(fraction).text(format!(
+            "Downloading {}: {} of {} ({:.1}%)",
+            app.download.path.join("/"),
+            fmt_bytes(app.download.bytes_read),
+            fmt_bytes(app.download.total_bytes),
+            fraction * 100.0
+        )));
+    }
+
     ui.separator();
 
     // Entries table, scrollable on its own: the breadcrumb and controls above
@@ -543,6 +558,14 @@ fn draw_browser(ui: &mut egui::Ui, app: &mut App) {
                                             .set_file_name(&entry.name)
                                             .save_file();
                                         if let Some(save_to) = save_to {
+                                            // Arm the progress bar before sending: the
+                                            // worker reports bytes as chunks arrive.
+                                            app.download = DownloadState {
+                                                active: true,
+                                                path: path.clone(),
+                                                total_bytes: entry.file_size,
+                                                bytes_read: 0,
+                                            };
                                             app.send(Command::Download { path, save_to });
                                         }
                                     }
