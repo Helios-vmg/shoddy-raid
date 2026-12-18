@@ -206,6 +206,8 @@ async fn read_back(
 ) -> Result<bool> {
     let resp = pool.read_file(with_session(pb::ReadFileRequest {
         path_components: path.iter().map(|s| s.to_string()).collect(),
+        offset: 0,
+        length: 0,
     }, token)).await?;
     let mut stream = resp.into_inner();
     let mut data = Vec::new();

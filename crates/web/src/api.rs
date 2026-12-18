@@ -474,8 +474,13 @@ async fn read_file_handler(
     let path_components: Vec<String> = params.path.split('/').map(|s| s.to_string()).collect();
     let mut pool_client = state.daemon.pool();
 
-    // Call daemon PoolService::ReadFile (server-streaming).
-    let stream_result = pool_client.read_file(pb::ReadFileRequest { path_components }).await;
+    // Call daemon PoolService::ReadFile (server-streaming). offset/length zero
+    // means the whole file.
+    let stream_result = pool_client.read_file(pb::ReadFileRequest {
+        path_components,
+        offset: 0,
+        length: 0,
+    }).await;
 
     match stream_result {
         Ok(resp) => {

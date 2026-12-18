@@ -12,7 +12,8 @@ service PoolService {
   rpc ListDirectory (ListDirectoryRequest) returns (ListDirectoryResponse);
 
   // Read a file back from the pool. Server-streaming: streams 1 MiB max
-  // contiguous data chunks, followed by a final status message.
+  // contiguous data chunks, followed by a final status message. The request's
+  // optional offset/length fields select a byte range; unset means whole file.
   rpc ReadFile (ReadFileRequest) returns (stream ReadFileChunk);
 
   // Add a file to the pool.
@@ -150,6 +151,17 @@ message InfoResult {
 message ReadFileRequest {
   // Path components where the file is stored in the pool filesystem.
   repeated string path_components = 1;
+
+  // Optional byte range to read: only [offset, offset + length) of the file is
+  // recovered and streamed (0-based). Both unset/zero means "read from the
+  // start"; a zero length with a non-zero offset reads nothing. Clients that do
+  // not set these fields get exactly the legacy whole-file behavior — only the
+  // superblocks overlapping the range are read from disk, so an offset reader
+  // (e.g. a FUSE mount) does not pay for every byte before its position.
+  uint64 offset = 2;
+
+  // Number of bytes to read starting at `offset`. Zero means "to end of file".
+  uint64 length = 3;
 }
 
 message ReadFileChunk {

@@ -679,7 +679,8 @@ impl PoolService for DaemonState {
         tokio::spawn(async move {
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut raid = raid.blocking_lock();
-                raid.read_file_stream(&dst_path, |chunk| -> anyhow::Result<()> {
+                // Shared emit closure: hand each reconstructed chunk to the client.
+                let emit = |chunk: &[u8]| -> anyhow::Result<()> {
                     status_tx.blocking_send(Ok(pb::ReadFileChunk {
                         data: chunk.to_vec(),
                         r#final: false,
@@ -689,7 +690,17 @@ impl PoolService for DaemonState {
                     }))
                     .map_err(|e| anyhow::anyhow!("client disconnected: {}", e))?;
                     Ok(())
-                })
+                };
+
+                // Whole-file read (legacy behavior) when no range is requested;
+                // otherwise only the superblocks overlapping [offset, offset+length)
+                // are touched — an offset-based reader (FUSE mount) does not pay
+                // for every byte before its position.
+                if req.offset == 0 && req.length == 0 {
+                    raid.read_file_stream(&dst_path, emit)
+                } else {
+                    raid.read_range_stream(&dst_path, req.offset, req.length, emit)
+                }
             })
             .await;
 

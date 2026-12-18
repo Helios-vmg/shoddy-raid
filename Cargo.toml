@@ -8,5 +8,6 @@ members = [
     "crates/web",
     "crates/poolgen",
     "crates/gui",
+    "crates/fuse",
 ]
 resolver = "2"

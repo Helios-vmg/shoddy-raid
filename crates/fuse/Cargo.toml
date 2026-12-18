@@ -1,0 +1,17 @@
+[package]
+name = "fuse"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "shoddy-raid-fuse"
+path = "src/main.rs"
+
+[dependencies]
+daemon = { path = "../daemon" }
+fuser = "0.19"
+tonic = { version = "0.14", features = ["tls-aws-lc"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"

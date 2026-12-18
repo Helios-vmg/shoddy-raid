@@ -135,6 +135,8 @@ async fn main() -> Result<()> {
     // 3. ReadFile (server-streaming)
     let mut stream = pool.read_file(with_session(pb::ReadFileRequest {
         path_components: vec!["testfile.bin".to_string()],
+        offset: 0,
+        length: 0,
     }, &token)).await?.into_inner();
     let mut total_bytes = 0u64;
     let mut chunks = 0u64;
@@ -375,6 +377,8 @@ async fn main() -> Result<()> {
     // Read back a.txt and verify content + hash.
     let mut stream = pool.read_file(with_session(pb::ReadFileRequest {
         path_components: vec!["up".to_string(), "a.txt".to_string()],
+        offset: 0,
+        length: 0,
     }, &token)).await?.into_inner();
     let mut data = Vec::new();
     let mut final_status = None;

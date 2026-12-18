@@ -131,6 +131,8 @@ pub fn spawn_worker(
                         let tok = token.clone().unwrap_or_default();
                         let resp = c.pool().read_file(with_session(pb::ReadFileRequest {
                             path_components: path.clone(),
+                            offset: 0,
+                            length: 0,
                         }, &tok)).await;
                         match resp {
                             Ok(r) => {

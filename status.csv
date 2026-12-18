@@ -23,7 +23,7 @@ CLI ReadFile command,✅,shoddy-raid main.rs ReadFile subcommand with graceful d
 CLI DeleteFile command,❌,design doc lists delete a file operation but CLI has no DeleteFile subcommand
 CLI selective scrub,❌,design doc lists integrity check on some selection of files but scrub is whole-pool only
 daemon mode,✅,crates/daemon gRPC server on configurable TCP endpoint with TLS
-FUSE interface,❌,implement a FUSE interface so the pool can be read by standard file methods
+FUSE interface,✅,crates/fuse shoddy-raid-fuse mounts the pool (via daemon) as a read-only FUSE fs: lookup/readdir via ListDirectory, ranged reads via ReadFile offset/length (libsraid::read_range_stream), AON files validated whole at open() via ReadFileStatus so no partial data leaks, graceful degradation + EROFS on all writes; live-tested with ls/find/cat/cp/dd/stat/df
 web,✅,implement a web interface that connects to the daemon
 GUI,✅,implement a cross-platform GUI to interact with the pool
 scenario 1 test,✅,pool_scenarios.rs scenario_1_multiple_rounds_stay_intact
@@ -42,4 +42,4 @@ clippy warnings libsraid,❌,3 warnings needless_range_loop chunks_exact immedia
 clippy warnings vdisk,❌,1 warning clone on Copy type
 dead_code markers,❌,#[allow(dead_code)] on get_disks get_geometry delete_file split_path join_path
 duplicate constants,❌,BLOCK_SIZE DATA_SIZE HASH_SIZE SUBBLOCK_SIZE SUBBLOCKS_PER_BLOCK HASH_BYTES duplicated across lib.rs db.rs pool.rs
-completely disconnect vdisk,❌,"vdisk is not compatible with parallel writing, and it's worth it to upgrade it"
+completely disconnect vdisk,❌,"vdisk is not compatible with parallel writing, and it's not worth it to upgrade it"
