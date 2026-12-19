@@ -35,8 +35,32 @@ service PoolService {
   // path exists as a file rather than a directory.
   rpc DeleteDirectory (DeleteDirectoryRequest) returns (DeleteDirectoryResponse);
 
-  // Scrub the pool and verify data integrity.
-  rpc Scrub (ScrubRequest) returns (ScrubResult);
+  // --- Background jobs ----------------------------------------------------
+  // Scrub, BurnIn and BurnInCheck start a job and return immediately. Progress
+  // and outcome are obtained from the matching *Status RPC. Only one job can be
+  // active at a time: starting another fails with FAILED_PRECONDITION. A job
+  // interrupted by the daemon ending resumes when the daemon is next started.
+  //
+  // The Cancel* RPCs also return immediately. The job's state is
+  // JOB_STATE_CANCELLING until it has actually stopped.
+
+  // Verify the integrity of every file, repairing what can be repaired.
+  rpc Scrub (ScrubRequest) returns (ScrubResponse);
+  rpc ScrubStatus (ScrubStatusRequest) returns (ScrubStatusResponse);
+  rpc CancelScrub (CancelScrubRequest) returns (CancelJobResponse);
+
+  // Write random data to every unused superblock. The pool is read-only until
+  // the burn-in ends: write requests fail with FAILED_PRECONDITION. Cannot be
+  // started while any upload session is active.
+  rpc BurnIn (BurnInRequest) returns (BurnInResponse);
+  rpc BurnInStatus (BurnInStatusRequest) returns (BurnInStatusResponse);
+  rpc CancelBurnIn (CancelBurnInRequest) returns (CancelJobResponse);
+
+  // Read the entire pool, counting an error against every superblock that is
+  // degraded or unreadable. Repairs nothing.
+  rpc BurnInCheck (BurnInCheckRequest) returns (BurnInCheckResponse);
+  rpc BurnInCheckStatus (BurnInCheckStatusRequest) returns (BurnInCheckStatusResponse);
+  rpc CancelBurnInCheck (CancelBurnInCheckRequest) returns (CancelJobResponse);
 
   // Selective scrub: integrity check on a selection of files.
   // NOT IMPLEMENTED yet — handler returns "not implemented" error.
@@ -227,6 +251,98 @@ message ScrubRequest {
   // Whether to perform a dry run (no repairs written to disk).
   bool dry_run = 1;
 }
+
+message ScrubResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+enum JobState {
+  JOB_STATE_NOT_STARTED = 0;
+  JOB_STATE_RUNNING = 1;
+  // Unfinished, but not being worked on, e.g. because a disk was missing when
+  // the daemon started. Starting the job again resumes it.
+  JOB_STATE_INTERRUPTED = 2;
+  // Cancelled, but has not stopped yet.
+  JOB_STATE_CANCELLING = 3;
+  JOB_STATE_CANCELLED = 4;
+  JOB_STATE_COMPLETED = 5;
+  // Given up on. See the error field.
+  JOB_STATE_FAILED = 6;
+}
+
+message CancelJobResponse {
+  // False if the job was not active, so there was nothing to cancel.
+  bool cancelled = 1;
+}
+
+message ScrubStatusRequest {}
+
+// Progress of the current scrub, or the outcome of the last one.
+message ScrubStatusResponse {
+  JobState state = 1;
+  bool dry_run = 2;
+  uint64 total_superblocks = 3;
+  uint64 completed_superblocks = 4;
+  // Files with damage, all of which is repairable.
+  uint64 repairable_or_repaired_files = 5;
+  uint64 repairable_or_repaired_blocks = 6;
+  // Files with unrecoverable damage.
+  repeated string damaged_files = 7;
+  // Repairs that could not be written to disk.
+  uint64 write_errors = 8;
+  uint64 raw_bytes_read = 9;
+  double elapsed_seconds = 10;
+  // Why the scrub failed or could not be resumed. Empty if neither.
+  string error = 11;
+}
+
+message CancelScrubRequest {}
+
+message BurnInRequest {}
+
+message BurnInResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+message BurnInStatusRequest {}
+
+// Progress of the current burn-in, or the outcome of the last one.
+message BurnInStatusResponse {
+  JobState state = 1;
+  uint64 total_superblocks = 2;
+  uint64 completed_superblocks = 3;
+  uint64 write_errors = 4;
+  // Why the burn-in failed or could not be resumed. Empty if neither.
+  string error = 5;
+}
+
+message CancelBurnInRequest {}
+
+message BurnInCheckRequest {}
+
+message BurnInCheckResponse {
+  // Empty — success is indicated by absence of error.
+}
+
+message BurnInCheckStatusRequest {}
+
+// Progress of the current burn-in check, or the outcome of the last one.
+message BurnInCheckStatusResponse {
+  JobState state = 1;
+  uint64 total_superblocks = 2;
+  uint64 scanned_superblocks = 3;
+  // Scanned superblocks whose contents are unknown, which were only checked for
+  // being readable: unused ones that the burn-in never got to.
+  uint64 unverified_superblocks = 4;
+  uint64 degraded_superblocks = 5;
+  uint64 unreadable_superblocks = 6;
+  uint64 raw_bytes_read = 7;
+  double elapsed_seconds = 8;
+  // Why the check failed or could not be resumed. Empty if neither.
+  string error = 9;
+}
+
+message CancelBurnInCheckRequest {}
 
 message ScrubResult {
   uint64 repairable_or_repaired_files = 1;

@@ -15,7 +15,7 @@
 //!     multiple files/directories into the browser window: a confirmation
 //!     dialog offers all-or-nothing or cancel before one atomic upload.
 //!   - Delete a file (DeleteFile)
-//!   - Scrub (dry-run toggle)
+//!   - Scrub (dry-run toggle, live progress, cancel)
 //!   - Admin tools: users/groups/permissions, reset password, change own password
 //!   - Daemon discovery via the daemon's UDP beacon (same mechanism the web UI
 //!     uses): a listener thread collects beacon offers and the login screen

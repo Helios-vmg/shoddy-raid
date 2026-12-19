@@ -369,11 +369,37 @@ pub fn spawn_worker(
                         let tok = token.clone().unwrap_or_default();
                         let resp = c.pool().scrub(with_session(pb::ScrubRequest { dry_run }, &tok)).await;
                         match resp {
-                            Ok(r) => {
-                                evt_tx.send(Event::ScrubOk { result: r.into_inner() }).ok();
+                            Ok(_) => {
+                                evt_tx.send(Event::ScrubOk).ok();
                             }
                             Err(e) => {
                                 evt_tx.send(Event::ScrubErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::ScrubStatus => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().scrub_status(with_session(pb::ScrubStatusRequest {}, &tok)).await;
+                        match resp {
+                            Ok(r) => {
+                                evt_tx.send(Event::ScrubStatusOk { status: r.into_inner() }).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::ScrubStatusErr { message: e.message().to_string() }).ok();
+                            }
+                        }
+                    }
+                    Command::CancelScrub => {
+                        let Some(c) = client.as_ref() else { continue };
+                        let tok = token.clone().unwrap_or_default();
+                        let resp = c.pool().cancel_scrub(with_session(pb::CancelScrubRequest {}, &tok)).await;
+                        match resp {
+                            Ok(_) => {
+                                evt_tx.send(Event::CancelScrubOk).ok();
+                            }
+                            Err(e) => {
+                                evt_tx.send(Event::CancelScrubErr { message: e.message().to_string() }).ok();
                             }
                         }
                     }

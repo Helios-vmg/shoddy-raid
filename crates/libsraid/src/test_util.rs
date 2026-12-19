@@ -165,21 +165,6 @@ impl Pool {
         gate.open();
     }
 
-    /// Opens the gate as soon as the job it's blocking is being cancelled.
-    pub(crate) fn open_on_cancel(
-        &self,
-        gate: Gate,
-        state: impl Fn(&LibSRaid) -> JobState + Send + 'static,
-    ) -> std::thread::JoinHandle<()> {
-        let raid = LibSRaid::open(&self.db_path).unwrap();
-        std::thread::spawn(move || {
-            while state(&raid) != JobState::Cancelling {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            gate.open();
-        })
-    }
-
     pub(crate) fn add_file(&mut self, name: &str) -> Result<bool> {
         let source = self.dir.path().join("source");
         std::fs::write(&source, vec![7u8; 1_500_000]).unwrap();

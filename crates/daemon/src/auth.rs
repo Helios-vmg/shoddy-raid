@@ -192,6 +192,13 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "AuthService/SetGroupsForUser",
     "AuthService/SetUserPermissions",
     "PoolService/AddFile",
+    "PoolService/BurnIn",
+    "PoolService/BurnInCheck",
+    "PoolService/BurnInCheckStatus",
+    "PoolService/BurnInStatus",
+    "PoolService/CancelBurnIn",
+    "PoolService/CancelBurnInCheck",
+    "PoolService/CancelScrub",
     "PoolService/CreateDirectory",
     "PoolService/DeleteDirectory",
     "PoolService/DeleteFile",
@@ -201,6 +208,7 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "PoolService/ReadFile",
     "PoolService/ReadFileStatus",
     "PoolService/Scrub",
+    "PoolService/ScrubStatus",
     "PoolService/SelectiveScrub",
     // Single permission gating the whole atomic upload session protocol
     // (BeginUpload + WriteUploadFile + AbortUpload). There is no point in

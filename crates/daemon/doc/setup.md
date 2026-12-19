@@ -155,10 +155,24 @@ The protocol is defined in `crates/daemon/proto/pool.proto` and
 | `CreateDirectory` | unary             | Creates an empty directory in the pool filesystem. Idempotent for existing directories — returns `created=false`; errors with `ALREADY_EXISTS` if the path exists as a file. |
 | `DeleteFile`      | unary             | Deletes a file from the pool (DB record removal, superblock reset).         |
 | `DeleteDirectory` | unary             | Recursively deletes a directory and everything it contains (files free their physical records and superblocks when no longer referenced; subdirectories are removed depth-first), all in one atomic transaction. Idempotent for absent paths — returns success; errors if the path exists as a file rather than a directory. |
-| `Scrub`           | unary             | Whole-pool integrity check and repair. Supports `dry_run`.                  |
+| `Scrub`           | unary             | Starts a whole-pool integrity check and repair in the background. Supports `dry_run`. |
+| `ScrubStatus`     | unary             | Progress of the current scrub, or the outcome of the last one.              |
+| `CancelScrub`     | unary             | Tells the scrub to stop. Its state is `JOB_STATE_CANCELLING` until it has.  |
+| `BurnIn`          | unary             | Starts writing random data to every unused superblock in the background. The pool is read-only meanwhile: write requests fail with `FAILED_PRECONDITION`. |
+| `BurnInStatus`    | unary             | Progress of the current burn-in, or the outcome of the last one.            |
+| `CancelBurnIn`    | unary             | Tells the burn-in to stop, like `CancelScrub`.                              |
+| `BurnInCheck`     | unary             | Starts reading the entire pool in the background, counting an error against every degraded or unreadable superblock. |
+| `BurnInCheckStatus` | unary           | Progress of the current burn-in check, or the outcome of the last one.      |
+| `CancelBurnInCheck` | unary           | Tells the burn-in check to stop, like `CancelScrub`.                        |
 | `SelectiveScrub`  | unary             | Integrity check on a selection of files. **Not implemented yet** — returns `UNIMPLEMENTED` ("not implemented"). |
 | `FileMetadata`    | unary             | Stored whole-file hash, superblock IDs, and file size for a path.           |
 | `ReadFileStatus`  | unary             | Lightweight metadata-only read: status fields (hash match, unrecoverable superblocks, aborted) without delivering data. |
+
+Scrub, burn-in and burn-in check are background jobs. Only one can be active at a
+time; starting another fails with `FAILED_PRECONDITION`. A job interrupted by the
+daemon ending resumes when the daemon is next started. Starting, querying and
+cancelling are separate permissions, so e.g. a user may be allowed to follow a
+job's progress without being able to stop it.
 
 ### `AuthService`
 

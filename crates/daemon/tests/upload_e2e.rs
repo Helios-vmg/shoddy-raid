@@ -592,6 +592,69 @@ async fn upload_e2e_all_checks() -> Result<()> {
     Ok(())
 }
 
+/// Repeats a status request until the job it's about has ended, and evaluates to
+/// the final status.
+macro_rules! wait_for_job {
+    ($pool:expr, $token:expr, $rpc:ident, $request:ident) => {
+        loop {
+            let status = $pool.$rpc(with_session(pb::$request {}, $token)).await?.into_inner();
+            if !matches!(status.state(), pb::JobState::Running | pb::JobState::Cancelling) {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+}
+
+/// Starts, follows and cancels each kind of background job.
+#[tokio::test]
+async fn background_jobs() -> Result<()> {
+    let env = setup().await;
+    let (mut pool, _auth, token) = connect_and_auth(&env.endpoint).await?;
+    let data = vec![0x22u8; 1_500_000];
+    assert!(upload_one(&mut pool, &token, &["file.bin"], data.clone()).await?.committed);
+
+    let scrub = pool.scrub_status(with_session(pb::ScrubStatusRequest {}, &token)).await?.into_inner();
+    assert_eq!(scrub.state(), pb::JobState::NotStarted);
+    let response = pool.cancel_scrub(with_session(pb::CancelScrubRequest {}, &token)).await?;
+    assert!(!response.into_inner().cancelled);
+
+    pool.scrub(with_session(pb::ScrubRequest { dry_run: true }, &token)).await?;
+    let scrub = wait_for_job!(pool, &token, scrub_status, ScrubStatusRequest);
+    assert_eq!(scrub.state(), pb::JobState::Completed, "{}", scrub.error);
+    assert!(scrub.dry_run);
+    assert_eq!(scrub.completed_superblocks, 2);
+    assert_eq!(scrub.repairable_or_repaired_blocks, 0);
+    assert!(scrub.damaged_files.is_empty());
+
+    // Cancel a burn-in. Until it has stopped, writes and other jobs are refused.
+    pool.burn_in(with_session(pb::BurnInRequest {}, &token)).await?;
+    let status = pool.scrub(with_session(pb::ScrubRequest { dry_run: true }, &token)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+    let status = pool.burn_in(with_session(pb::BurnInRequest {}, &token)).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+    let response = pool.cancel_burn_in(with_session(pb::CancelBurnInRequest {}, &token)).await?;
+    assert!(response.into_inner().cancelled);
+    let burn_in = wait_for_job!(pool, &token, burn_in_status, BurnInStatusRequest);
+    assert_eq!(burn_in.state(), pb::JobState::Cancelled, "{}", burn_in.error);
+    assert!(burn_in.completed_superblocks < burn_in.total_superblocks);
+    assert!(upload_one(&mut pool, &token, &["after.bin"], data.clone()).await?.committed);
+
+    // What was burnt in is checked in full, the rest only for being readable.
+    pool.burn_in_check(with_session(pb::BurnInCheckRequest {}, &token)).await?;
+    let check = wait_for_job!(pool, &token, burn_in_check_status, BurnInCheckStatusRequest);
+    assert_eq!(check.state(), pb::JobState::Completed, "{}", check.error);
+    assert_eq!(check.scanned_superblocks, check.total_superblocks);
+    assert!(check.unverified_superblocks > 0);
+    assert_eq!(check.degraded_superblocks + check.unreadable_superblocks, 0);
+    let response = pool.cancel_burn_in_check(with_session(pb::CancelBurnInCheckRequest {}, &token)).await?;
+    assert!(!response.into_inner().cancelled);
+
+    assert!(read_back(&mut pool, &token, &["file.bin"], data.len()).await?);
+    assert!(read_back(&mut pool, &token, &["after.bin"], data.len()).await?);
+    Ok(())
+}
+
 /// Generates `count` files with sizes drawn from an exponential distribution
 /// over [min_size, max_size], each filled with deterministic pseudo-random
 /// data. Returns `(name, data)` pairs.

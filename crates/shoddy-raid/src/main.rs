@@ -2,7 +2,7 @@ mod utils;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use libsraid::LibSRaid;
+use libsraid::{JobState, LibSRaid};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -213,7 +213,31 @@ fn main() -> Result<()> {
         Commands::Scrub { db_path } => {
             let mut raid = LibSRaid::open(&db_path)
                 .with_context(|| format!("Failed to open pool at {db_path:?}"))?;
-            let result = raid.scrub(false).context("Failed to scrub pool")?;
+            // One that was interrupted has been resumed by opening the pool.
+            let status = raid.scrub_status()?;
+            if status.state != JobState::Running || status.dry_run {
+                raid.scrub(false).context("Failed to scrub pool")?;
+            }
+
+            let result = loop {
+                let status = raid.scrub_status()?;
+                eprint!(
+                    "\rScrubbed {} of {} superblocks",
+                    status.completed_superblocks, status.total_superblocks
+                );
+                if !matches!(status.state, JobState::Running | JobState::Cancelling) {
+                    eprintln!();
+                    break status;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            };
+            if result.state != JobState::Completed {
+                return Err(anyhow::anyhow!(
+                    "The scrub did not finish ({:?}): {}",
+                    result.state,
+                    result.error.as_deref().unwrap_or("no error reported")
+                ));
+            }
 
             println!("Scrub completed:");
             println!(
@@ -225,6 +249,7 @@ fn main() -> Result<()> {
                 result.repairable_or_repaired_blocks
             );
             println!("  Damaged files: {}", result.damaged_files.len());
+            println!("  Failed writes: {}", result.write_errors);
             println!(
                 "  Raw bytes read: {}",
                 utils::format_bytes(result.raw_bytes_read)

@@ -9,7 +9,7 @@
 
 use crate::device::open_device_uncached;
 use crate::timed_io::{DeviceOpener, IoError, Op, TimedDisk, on_all_disks};
-use crate::{LibSRaid, PoolGeometry, burn_in, db};
+use crate::{LibSRaid, PoolGeometry, burn_in, db, scrub};
 use anyhow::{Context as _, Result, anyhow};
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior};
@@ -59,15 +59,17 @@ pub enum JobState {
 pub(crate) enum Job {
     BurnIn,
     BurnInCheck,
+    Scrub,
 }
 
 impl Job {
-    const ALL: [Job; 2] = [Job::BurnIn, Job::BurnInCheck];
+    const ALL: [Job; 3] = [Job::BurnIn, Job::BurnInCheck, Job::Scrub];
 
     fn name(self) -> &'static str {
         match self {
             Job::BurnIn => "burn_in",
             Job::BurnInCheck => "burn_in_check",
+            Job::Scrub => "scrub",
         }
     }
 
@@ -75,6 +77,7 @@ impl Job {
         match self {
             Job::BurnIn => burn_in::run_burn_in(ctx),
             Job::BurnInCheck => burn_in::run_check(ctx),
+            Job::Scrub => scrub::run_scrub(ctx),
         }
     }
 
@@ -266,8 +269,8 @@ impl LibSRaid {
         }
     }
 
-    /// Returns false if there was nothing to cancel. The job has ended when this
-    /// returns, unless it's running in another process.
+    /// Tells a job to stop, without waiting for it to. Returns false if there was
+    /// nothing to cancel.
     pub(crate) fn cancel_job(&mut self, job: Job) -> Result<bool> {
         if !job.is_active(&self.conn)? {
             return Ok(false);
@@ -276,7 +279,7 @@ impl LibSRaid {
             "UPDATE state SET value = ?1 WHERE key = ?2 AND value = ?3",
             (CANCELLING, job.key(STATE), RUNNING),
         )?;
-        self.worker = None;
+        // If it's not running, there's no one else to complete the cancellation.
         if let Some(_lock) = try_lock(&self.db_path)? {
             job.finish_cancelling(&self.conn)?;
         }

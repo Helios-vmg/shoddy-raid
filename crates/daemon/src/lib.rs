@@ -3,7 +3,7 @@ pub mod config;
 
 use anyhow::{Context, Result};
 use libsraid::device::BoxDevice;
-use libsraid::{LibSRaid, PoolGeometry};
+use libsraid::{JobState, LibSRaid, PoolGeometry};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use rusqlite::Transaction;
@@ -457,6 +457,18 @@ fn require_writable(raid: &LibSRaid) -> Result<(), Status> {
         .map_err(|e| Status::failed_precondition(e.to_string()))
 }
 
+fn job_state_to_pb(state: JobState) -> pb::JobState {
+    match state {
+        JobState::NotStarted => pb::JobState::NotStarted,
+        JobState::Running => pb::JobState::Running,
+        JobState::Interrupted => pb::JobState::Interrupted,
+        JobState::Cancelling => pb::JobState::Cancelling,
+        JobState::Cancelled => pb::JobState::Cancelled,
+        JobState::Completed => pb::JobState::Completed,
+        JobState::Failed => pb::JobState::Failed,
+    }
+}
+
 /// Joins path components into a single PathBuf (e.g. ["a", "b", "c"] -> "a/b/c").
 fn path_from_components(components: &[&str]) -> std::path::PathBuf {
     components.join("/").into()
@@ -870,30 +882,132 @@ impl PoolService for DaemonState {
     async fn scrub(
         &self,
         request: Request<pb::ScrubRequest>,
-    ) -> Result<Response<pb::ScrubResult>, Status> {
+    ) -> Result<Response<pb::ScrubResponse>, Status> {
         self.require_permission(request.metadata(), "PoolService/Scrub").await?;
         let req = request.into_inner();
         let mut raid = self.raid.lock().await;
         if !req.dry_run {
             require_writable(&raid)?;
         }
-        let result = raid
-            .scrub(req.dry_run)
-            .map_err(|e| Status::internal(format!("Failed to scrub pool: {}", e)))?;
+        raid.scrub(req.dry_run)
+            .map_err(|e| Status::failed_precondition(format!("Failed to start scrub: {}", e)))?;
+        Ok(Response::new(pb::ScrubResponse {}))
+    }
 
-        let damaged_files: Vec<String> = result
-            .damaged_files
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-
-        Ok(Response::new(pb::ScrubResult {
-            repairable_or_repaired_files: result.repairable_or_repaired_files,
-            repairable_or_repaired_blocks: result.repairable_or_repaired_blocks,
-            damaged_files,
-            raw_bytes_read: result.raw_bytes_read,
-            elapsed_seconds: result.elapsed_seconds,
+    async fn scrub_status(
+        &self,
+        request: Request<pb::ScrubStatusRequest>,
+    ) -> Result<Response<pb::ScrubStatusResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/ScrubStatus").await?;
+        let status = self.raid.lock().await
+            .scrub_status()
+            .map_err(|e| Status::internal(format!("Failed to get scrub status: {}", e)))?;
+        Ok(Response::new(pb::ScrubStatusResponse {
+            state: job_state_to_pb(status.state).into(),
+            dry_run: status.dry_run,
+            total_superblocks: status.total_superblocks,
+            completed_superblocks: status.completed_superblocks,
+            repairable_or_repaired_files: status.repairable_or_repaired_files,
+            repairable_or_repaired_blocks: status.repairable_or_repaired_blocks,
+            damaged_files: status.damaged_files.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+            write_errors: status.write_errors,
+            raw_bytes_read: status.raw_bytes_read,
+            elapsed_seconds: status.elapsed_seconds,
+            error: status.error.unwrap_or_default(),
         }))
+    }
+
+    async fn cancel_scrub(
+        &self,
+        request: Request<pb::CancelScrubRequest>,
+    ) -> Result<Response<pb::CancelJobResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/CancelScrub").await?;
+        let cancelled = self.raid.lock().await
+            .cancel_scrub()
+            .map_err(|e| Status::internal(format!("Failed to cancel scrub: {}", e)))?;
+        Ok(Response::new(pb::CancelJobResponse { cancelled }))
+    }
+
+    async fn burn_in(
+        &self,
+        request: Request<pb::BurnInRequest>,
+    ) -> Result<Response<pb::BurnInResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/BurnIn").await?;
+        let mut raid = self.raid.lock().await;
+        raid.burn_in()
+            .map_err(|e| Status::failed_precondition(format!("Failed to start burn-in: {}", e)))?;
+        Ok(Response::new(pb::BurnInResponse {}))
+    }
+
+    async fn burn_in_status(
+        &self,
+        request: Request<pb::BurnInStatusRequest>,
+    ) -> Result<Response<pb::BurnInStatusResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/BurnInStatus").await?;
+        let status = self.raid.lock().await
+            .burn_in_status()
+            .map_err(|e| Status::internal(format!("Failed to get burn-in status: {}", e)))?;
+        Ok(Response::new(pb::BurnInStatusResponse {
+            state: job_state_to_pb(status.state).into(),
+            total_superblocks: status.total_superblocks,
+            completed_superblocks: status.completed_superblocks,
+            write_errors: status.write_errors,
+            error: status.error.unwrap_or_default(),
+        }))
+    }
+
+    async fn cancel_burn_in(
+        &self,
+        request: Request<pb::CancelBurnInRequest>,
+    ) -> Result<Response<pb::CancelJobResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/CancelBurnIn").await?;
+        let cancelled = self.raid.lock().await
+            .cancel_burn_in()
+            .map_err(|e| Status::internal(format!("Failed to cancel burn-in: {}", e)))?;
+        Ok(Response::new(pb::CancelJobResponse { cancelled }))
+    }
+
+    async fn burn_in_check(
+        &self,
+        request: Request<pb::BurnInCheckRequest>,
+    ) -> Result<Response<pb::BurnInCheckResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/BurnInCheck").await?;
+        let mut raid = self.raid.lock().await;
+        raid.burn_in_check()
+            .map_err(|e| Status::failed_precondition(format!("Failed to start burn-in check: {}", e)))?;
+        Ok(Response::new(pb::BurnInCheckResponse {}))
+    }
+
+    async fn burn_in_check_status(
+        &self,
+        request: Request<pb::BurnInCheckStatusRequest>,
+    ) -> Result<Response<pb::BurnInCheckStatusResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/BurnInCheckStatus").await?;
+        let status = self.raid.lock().await
+            .burn_in_check_status()
+            .map_err(|e| Status::internal(format!("Failed to get burn-in check status: {}", e)))?;
+        Ok(Response::new(pb::BurnInCheckStatusResponse {
+            state: job_state_to_pb(status.state).into(),
+            total_superblocks: status.total_superblocks,
+            scanned_superblocks: status.scanned_superblocks,
+            unverified_superblocks: status.unverified_superblocks,
+            degraded_superblocks: status.degraded_superblocks,
+            unreadable_superblocks: status.unreadable_superblocks,
+            raw_bytes_read: status.raw_bytes_read,
+            elapsed_seconds: status.elapsed_seconds,
+            error: status.error.unwrap_or_default(),
+        }))
+    }
+
+    async fn cancel_burn_in_check(
+        &self,
+        request: Request<pb::CancelBurnInCheckRequest>,
+    ) -> Result<Response<pb::CancelJobResponse>, Status> {
+        self.require_permission(request.metadata(), "PoolService/CancelBurnInCheck").await?;
+        let cancelled = self.raid.lock().await
+            .cancel_burn_in_check()
+            .map_err(|e| Status::internal(format!("Failed to cancel burn-in check: {}", e)))?;
+        Ok(Response::new(pb::CancelJobResponse { cancelled }))
     }
 
     async fn selective_scrub(

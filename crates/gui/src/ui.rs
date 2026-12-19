@@ -5,6 +5,7 @@
 use crate::app::{App, DownloadState, PendingDrop, View};
 use crate::config;
 use crate::messages::{Command, UploadEntry};
+use daemon::pb;
 use eframe::egui;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -30,6 +31,9 @@ impl eframe::App for GuiApp {
         // worker events; without further input nothing would trigger a redraw
         // until the mouse moves. Keep redrawing (~10 fps) while any command is
         // still in flight so results appear promptly.
+        if let Some(wait) = self.app.poll_scrub() {
+            ui.ctx().request_repaint_after(wait);
+        }
         if self.app.pending_ops > 0 {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -65,6 +69,8 @@ impl eframe::App for GuiApp {
                     }
                     if ui.button("Admin tools").clicked() {
                         app.view = View::Admin;
+                        // One may be running already, or have been run before.
+                        app.scrub_poll_at = Some(std::time::Instant::now());
                         app.send(Command::ListUsers);
                         app.send(Command::ListGroups);
                         app.send(Command::ListPermissions);
@@ -813,11 +819,47 @@ fn draw_admin_body(ui: &mut egui::Ui, app: &mut App) {
     ui.group(|ui| {
         ui.label("Scrub");
         ui.checkbox(&mut app.scrub_dry_run, "dry run");
-        if ui.button("Run scrub").clicked() {
-            app.send(Command::Scrub { dry_run: app.scrub_dry_run });
-        }
-        if let Some(r) = app.scrub_result.clone() {
-            ui.label(r);
+        let state = app.scrub_status.as_ref().map(|s| s.state()).unwrap_or_default();
+        let active = matches!(state, pb::JobState::Running | pb::JobState::Cancelling);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!active, egui::Button::new("Run scrub")).clicked() {
+                app.send(Command::Scrub { dry_run: app.scrub_dry_run });
+            }
+            // An interrupted scrub can be cancelled too, instead of resumed.
+            let cancellable = matches!(state, pb::JobState::Running | pb::JobState::Interrupted);
+            if ui.add_enabled(cancellable, egui::Button::new("Cancel scrub")).clicked() {
+                app.send(Command::CancelScrub);
+            }
+        });
+        if let Some(s) = app.scrub_status.as_ref().filter(|_| state != pb::JobState::NotStarted) {
+            let progress = s.completed_superblocks as f32 / s.total_superblocks.max(1) as f32;
+            if active {
+                ui.add(egui::ProgressBar::new(progress.min(1.0)).show_percentage());
+            }
+            ui.label(format!(
+                "{}{}\nRepair{} files: {}\nRepair{} blocks: {}\nDamaged: {}\nFailed writes: {}\nBytes read: {}\nElapsed: {:.3}s",
+                match state {
+                    pb::JobState::NotStarted => "Not started",
+                    pb::JobState::Running => "Running",
+                    pb::JobState::Interrupted => "Interrupted",
+                    pb::JobState::Cancelling => "Cancelling",
+                    pb::JobState::Cancelled => "Cancelled",
+                    pb::JobState::Completed => "Completed",
+                    pb::JobState::Failed => "Failed",
+                },
+                if s.dry_run { " (dry run)" } else { "" },
+                if s.dry_run { "able" } else { "ed" },
+                s.repairable_or_repaired_files,
+                if s.dry_run { "able" } else { "ed" },
+                s.repairable_or_repaired_blocks,
+                s.damaged_files.join(", "),
+                s.write_errors,
+                s.raw_bytes_read,
+                s.elapsed_seconds,
+            ));
+            if !s.error.is_empty() {
+                ui.label(format!("Error: {}", s.error));
+            }
         }
     });
 

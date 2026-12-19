@@ -311,8 +311,15 @@ async fn main() -> Result<()> {
     assert_eq!(err.code(), tonic::Code::Unimplemented, "expected unimplemented");
 
     // 8. Scrub
-    let resp = pool.scrub(with_session(pb::ScrubRequest { dry_run: true }, &token)).await?;
-    let scrub = resp.into_inner();
+    pool.scrub(with_session(pb::ScrubRequest { dry_run: true }, &token)).await?;
+    let scrub = loop {
+        let status = pool.scrub_status(with_session(pb::ScrubStatusRequest {}, &token)).await?.into_inner();
+        if !matches!(status.state(), pb::JobState::Running | pb::JobState::Cancelling) {
+            break status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(scrub.state(), pb::JobState::Completed, "scrub failed: {}", scrub.error);
     println!("SCRUB: repairable_files={} repairable_blocks={} damaged={:?} bytes_read={} elapsed={:.3}",
         scrub.repairable_or_repaired_files, scrub.repairable_or_repaired_blocks,
         scrub.damaged_files, scrub.raw_bytes_read, scrub.elapsed_seconds);

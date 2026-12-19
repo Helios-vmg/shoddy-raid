@@ -6,6 +6,7 @@ mod file_ops;
 mod fs;
 mod job;
 mod pool;
+mod scrub;
 mod sys;
 #[cfg(test)]
 mod test_util;
@@ -15,10 +16,10 @@ mod utils;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 pub use burn_in::{BurnInCheckStatus, BurnInStatus};
 pub use job::JobState;
+pub use scrub::ScrubStatus;
 
 /// Pool geometry (disk count, min disk size) and derived sizing helpers.
 pub use pool::PoolGeometry;
@@ -37,16 +38,6 @@ pub struct DiskInfo {
     pub size: u64,
     pub block_size: u64,
     pub serial: Option<String>,
-}
-
-/// Result of a scrub operation
-#[derive(Debug)]
-pub struct ScrubResult {
-    pub repairable_or_repaired_files: u64,
-    pub repairable_or_repaired_blocks: u64,
-    pub damaged_files: Vec<PathBuf>,
-    pub raw_bytes_read: u64,
-    pub elapsed_seconds: f64,
 }
 
 /// Result of a read operation.
@@ -738,173 +729,6 @@ impl LibSRaid {
         })?;
         result.data = out;
         Ok(result)
-    }
-
-    /// Scrubs the pool and verifies data integrity
-    pub fn scrub(&mut self, dry_run: bool) -> Result<ScrubResult> {
-        if !dry_run {
-            self.ensure_writable()?;
-        }
-        let start_time = Instant::now();
-
-        let tx = self
-            .conn
-            .transaction()
-            .context("Failed to start database transaction")?;
-
-        let geom = db::get_geometry_with_tx(&tx)?;
-        let disks = db::get_disks_with_tx(&tx)?;
-
-        tx.commit()
-            .context("Failed to commit database transaction")?;
-
-        // Open all disk files
-        let mut disk_files = db::open_disks_from_diskinfo(&disks)?;
-
-        // Read all physical files from database
-        let mut physical_files: Vec<(i64, u64, String)> = Vec::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, size, hash FROM physical_files")?;
-        let physical_file_iter =
-            stmt.query_map((), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-
-        for pf in physical_file_iter {
-            physical_files.push(pf?);
-        }
-
-        // Track errors
-        let mut repairable_or_repaired_files: u64 = 0;
-        let mut repairable_or_repaired_blocks: u64 = 0;
-        let mut damaged_files: Vec<PathBuf> = Vec::new();
-        let mut raw_bytes_read: u64 = 0;
-
-        // Process each physical file
-        for (physical_file_id, _file_size, _stored_hash) in &physical_files {
-            let mut file_damaged = false;
-
-            // Read superblock assignments
-            let mut superblocks_stmt = self.conn.prepare(
-                "SELECT id FROM superblocks WHERE physical_file_id = ?1 ORDER BY file_order",
-            )?;
-            let superblock_iter =
-                superblocks_stmt.query_map((physical_file_id,), |row| row.get(0))?;
-            let mut superblocks: Vec<u64> = Vec::new();
-            for sb in superblock_iter {
-                superblocks.push(sb?);
-            }
-
-            // Process each superblock
-            for superblock_id in &superblocks {
-                let superblock_offset = superblock_id * BLOCK_SIZE;
-
-                // Read entire superblock from all disks
-                let mut superblock_data: Vec<Vec<u8>> = Vec::new();
-                for disk_file in &mut disk_files {
-                    let mut block_data = vec![0u8; BLOCK_SIZE as usize];
-                    disk_file
-                        .read(superblock_offset, &mut block_data)
-                        .with_context(|| {
-                            format!("Failed to read block for superblock {}", superblock_id)
-                        })?;
-                    superblock_data.push(block_data);
-                    raw_bytes_read += BLOCK_SIZE;
-                }
-
-                // Process each vertical supersubblock (VSSB)
-                for subblock_idx in 0..SUBBLOCKS_PER_BLOCK {
-                    // Collect all subblocks for this VSSB
-                    let mut vssb_subblocks: Vec<Vec<u8>> = Vec::new();
-                    for superblock in superblock_data.iter().take(geom.num_disks) {
-                        let subblock_offset = subblock_idx * SUBBLOCK_SIZE as usize;
-                        let subblock = superblock
-                            [subblock_offset..subblock_offset + SUBBLOCK_SIZE as usize]
-                            .to_vec();
-                        vssb_subblocks.push(subblock);
-                    }
-
-                    // Collect hashes for this VSSB
-                    let mut vssb_hashes: Vec<[u8; 32]> = Vec::new();
-                    for superblock in superblock_data.iter().take(geom.num_disks) {
-                        let hash_offset = DATA_SIZE as usize + subblock_idx * 32;
-                        let hash_bytes: [u8; 32] = superblock[hash_offset..hash_offset + 32]
-                            .try_into()
-                            .expect("Failed to extract hash");
-                        vssb_hashes.push(hash_bytes);
-                    }
-
-                    // Count how many subblocks have matching hashes
-                    let mut matching_count = 0;
-                    let mut mismatched_indices: Vec<usize> = Vec::new();
-
-                    for disk_idx in 0..geom.num_disks {
-                        let hash = blake3::hash(&vssb_subblocks[disk_idx]);
-                        if hash.as_bytes() == vssb_hashes[disk_idx].as_slice() {
-                            matching_count += 1;
-                        } else {
-                            mismatched_indices.push(disk_idx);
-                        }
-                    }
-
-                    if matching_count == geom.num_disks as usize {
-                        // All hashes match, data is correct
-                        continue;
-                    }
-
-                    // There are mismatches, check if repairable
-                    if mismatched_indices.len() > 1 {
-                        // More than one disk has mismatched hash - unrepairable
-                        file_damaged = true;
-                    } else if mismatched_indices.len() == 1 {
-                        // Exactly one subblock is corrupted (either a data disk or the
-                        // parity disk). Reconstruct it as the XOR of all other members:
-                        // for a damaged data disk that includes the valid parity, and for
-                        // damaged parity it is simply the XOR of the valid data disks.
-                        let damaged_disk = mismatched_indices[0];
-
-                        let mut corrected = [0u8; SUBBLOCK_SIZE as usize];
-                        for (disk, data) in vssb_subblocks.iter().enumerate() {
-                            if disk != damaged_disk {
-                                for j in 0..SUBBLOCK_SIZE as usize {
-                                    corrected[j] ^= data[j];
-                                }
-                            }
-                        }
-
-                        repairable_or_repaired_blocks += 1;
-
-                        if !dry_run {
-                            // Write the reconstructed subblock back to disk. The stored
-                            // hash was computed for this exact content, so it matches again.
-                            let seek_pos = superblock_offset + (subblock_idx as u64) * SUBBLOCK_SIZE;
-                            disk_files[damaged_disk]
-                                .write(seek_pos, &corrected)
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to write corrected data to disk {}",
-                                        damaged_disk
-                                    )
-                                })?;
-                        }
-                    }
-                }
-            }
-
-            if file_damaged {
-                damaged_files.push(PathBuf::from(format!("physical_file_{}", physical_file_id)));
-                repairable_or_repaired_files += 1;
-            }
-        }
-
-        let elapsed_seconds = start_time.elapsed().as_secs_f64();
-
-        Ok(ScrubResult {
-            repairable_or_repaired_files,
-            repairable_or_repaired_blocks,
-            damaged_files,
-            raw_bytes_read,
-            elapsed_seconds,
-        })
     }
 
     /// Returns information about the pool

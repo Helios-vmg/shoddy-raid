@@ -263,7 +263,15 @@ fn scenario_3_single_bit_flip_is_recoverable() {
 
     // The self-healing read already relocated the damaged superblock (fresh
     // parity + hashes written), so a scrub now finds nothing left to repair.
-    let result = raid.scrub(false).expect("scrub failed");
+    raid.scrub(false).expect("failed to start scrub");
+    let result = loop {
+        let status = raid.scrub_status().expect("failed to get scrub status");
+        if status.state != libsraid::JobState::Running {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(result.state, libsraid::JobState::Completed);
     assert_eq!(
         result.repairable_or_repaired_blocks, 0,
         "the self-healing read should have already relocated the damaged superblock"

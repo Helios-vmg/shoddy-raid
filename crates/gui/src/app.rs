@@ -7,6 +7,7 @@ use crate::messages::{Command, Event, UploadEntry};
 use daemon::pb;
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
 
 /// The full UI state. Owns the command/event channel ends, the session, the
 /// daemon discovery state, and the per-view data.
@@ -66,7 +67,10 @@ pub struct App {
     /// the daemon until the user clicks Delete.
     pub pending_delete_file: Option<Vec<String>>,
     // Scrub
-    pub scrub_result: Option<String>,
+    pub scrub_status: Option<pb::ScrubStatusResponse>,
+    /// When to next request the scrub's status. `None` while there's no reason
+    /// to expect it to change, or while a request is in flight.
+    pub scrub_poll_at: Option<Instant>,
     // Admin
     pub users: Vec<pb::UserEntry>,
     pub groups: Vec<pb::GroupEntry>,
@@ -95,6 +99,9 @@ pub struct App {
     /// (pool details, delete, list, ...) appear without needing mouse input.
     pub pending_ops: usize,
 }
+
+/// How often to request the status of a running scrub.
+const SCRUB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(PartialEq)]
 pub enum View {
@@ -201,7 +208,8 @@ impl App {
             pending_drop: None,
             pending_delete_dir: None,
             pending_delete_file: None,
-            scrub_result: None,
+            scrub_status: None,
+            scrub_poll_at: None,
             users: Vec::new(),
             groups: Vec::new(),
             permissions: Vec::new(),
@@ -231,6 +239,18 @@ impl App {
         if self.cmd_tx.send(cmd).is_ok() {
             self.pending_ops += 1;
         }
+    }
+
+    /// Requests the scrub's status if it's time to. Returns how long to wait
+    /// until calling this again, if it's needed at all.
+    pub fn poll_scrub(&mut self) -> Option<Duration> {
+        let remaining = self.scrub_poll_at?.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.scrub_poll_at = None;
+            self.send(Command::ScrubStatus);
+            return None;
+        }
+        Some(remaining)
     }
 
     /// Restarts the beacon listener on `port` (stopping the previous thread)
@@ -303,6 +323,8 @@ impl App {
                 Event::LogoutOk => {
                     self.logged_in = false;
                     self.token.clear();
+                    self.scrub_status = None;
+                    self.scrub_poll_at = None;
                     self.view = View::Login;
                     self.status = "Logged out".to_string();
                 }
@@ -403,18 +425,26 @@ impl App {
                     self.send(Command::ListDir { path: self.current_path.clone() });
                 }
                 Event::DeleteDirectoryErr { message } => self.status = format!("Delete directory error: {}", message),
-                Event::ScrubOk { result } => {
-                    self.scrub_result = Some(format!(
-                        "Repaired files: {}\nRepaired blocks: {}\nDamaged: {}\nBytes read: {}\nElapsed: {:.3}s",
-                        result.repairable_or_repaired_files,
-                        result.repairable_or_repaired_blocks,
-                        result.damaged_files.join(", "),
-                        result.raw_bytes_read,
-                        result.elapsed_seconds,
-                    ));
-                    self.status = "Scrub complete".to_string();
+                Event::ScrubOk => {
+                    self.status = "Scrub started".to_string();
+                    self.scrub_poll_at = Some(Instant::now());
                 }
-                Event::ScrubErr { message } => self.status = format!("Scrub error: {}", message),
+                Event::ScrubErr { message } => {
+                    self.status = format!("Scrub error: {}", message);
+                    // It may be because one is already running.
+                    self.scrub_poll_at = Some(Instant::now());
+                }
+                Event::ScrubStatusOk { status } => {
+                    let active = matches!(status.state(), pb::JobState::Running | pb::JobState::Cancelling);
+                    self.scrub_poll_at = (active && self.logged_in).then(|| Instant::now() + SCRUB_POLL_INTERVAL);
+                    self.scrub_status = Some(status);
+                }
+                Event::ScrubStatusErr { message } => self.status = format!("Scrub status error: {}", message),
+                Event::CancelScrubOk => {
+                    self.status = "Scrub cancelled".to_string();
+                    self.scrub_poll_at = Some(Instant::now());
+                }
+                Event::CancelScrubErr { message } => self.status = format!("Cancel scrub error: {}", message),
                 Event::ListUsersOk { users } => self.users = users,
                 Event::ListUsersErr { message } => self.status = format!("List users error: {}", message),
                 Event::ListGroupsOk { groups } => self.groups = groups,

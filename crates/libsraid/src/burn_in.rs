@@ -111,7 +111,7 @@ impl LibSRaid {
     pub(crate) fn burn_in_with(&mut self, disks: Vec<TimedDisk>) -> Result<()> {
         let lock = self.lock_for_job(Job::BurnIn)?;
         if Arc::strong_count(&self.write_lease) > 1 {
-            return Err(anyhow!("The pool's disks are open for writing"));
+            return Err(anyhow!("The pool's disks are open for writing, e.g. by an upload in progress"));
         }
         self.start_job(Job::BurnIn, lock, disks, |tx| {
             let total = db::count_free_superblocks_with_tx(tx)?;
@@ -123,12 +123,11 @@ impl LibSRaid {
         })
     }
 
-    /// Stops the burn-in. The pool is writable again when this returns, unless
-    /// the burn-in is running in another process, which then stops shortly.
-    /// Returns false if there was nothing to cancel.
-    ///
-    /// Waits for the superblock being written, which takes as long as the IO
-    /// timeouts allow if a disk isn't responding.
+    /// Tells the burn-in to stop, and returns immediately. It's first done with
+    /// the superblock being written, which takes as long as the IO timeouts allow
+    /// if a disk isn't responding. Until then its state is
+    /// [`JobState::Cancelling`], and the pool remains read-only. Returns false if
+    /// there was nothing to cancel.
     pub fn cancel_burn_in(&mut self) -> Result<bool> {
         self.cancel_job(Job::BurnIn)
     }
@@ -180,9 +179,8 @@ impl LibSRaid {
         })
     }
 
-    /// Stops the burn-in check. Errors found so far remain counted. Returns
-    /// false if there was nothing to cancel. Waits like
-    /// [`LibSRaid::cancel_burn_in`] does.
+    /// Tells the burn-in check to stop, in the same way as
+    /// [`LibSRaid::cancel_burn_in`]. Errors found so far remain counted.
     pub fn cancel_burn_in_check(&mut self) -> Result<bool> {
         self.cancel_job(Job::BurnInCheck)
     }
@@ -620,17 +618,12 @@ mod tests {
         assert_eq!(read.pending_recovery_superblocks, 1);
 
         assert!(!pool.raid.cancel_burn_in_check().unwrap());
-        let opener = pool.open_on_cancel(gate, |raid| {
-            let state = raid.burn_in_status().unwrap().state;
-            if state == JobState::Cancelling {
-                assert!(raid.ensure_writable().is_err());
-            }
-            state
-        });
         assert!(pool.raid.cancel_burn_in().unwrap());
-        opener.join().unwrap();
         let status = pool.raid.burn_in_status().unwrap();
-        assert_eq!(status.state, JobState::Cancelled);
+        assert_eq!(status.state, JobState::Cancelling);
+        assert!(pool.raid.ensure_writable().is_err());
+        gate.open();
+        assert_eq!(finish_burn_in(&pool.raid).state, JobState::Cancelled);
         assert!(!pool.raid.cancel_burn_in().unwrap());
         pool.add_file("other").unwrap();
     }
@@ -683,6 +676,7 @@ mod tests {
         assert!(status.error.is_some());
         // Only one job may be unfinished at a time.
         assert!(raid.burn_in_check().is_err());
+        assert!(raid.scrub(true).is_err());
 
         std::fs::rename(&away, &pool.disk_paths[1]).unwrap();
         raid.burn_in().unwrap();
@@ -690,6 +684,19 @@ mod tests {
         assert_eq!(status.state, JobState::Completed);
         assert!(status.error.is_none());
         assert_eq!(status.completed_superblocks, NUM_SUPERBLOCKS);
+    }
+
+    #[test]
+    fn interrupted_burn_in_can_be_cancelled() {
+        let mut pool = create_pool();
+        let gate = pool.start_gated(true, 2, LibSRaid::burn_in_with);
+        pool.interrupt(gate);
+        // With no one running it, this takes effect right away.
+        assert!(pool.raid.cancel_burn_in().unwrap());
+        let status = pool.raid.burn_in_status().unwrap();
+        assert_eq!(status.state, JobState::Cancelled);
+        pool.raid.ensure_writable().unwrap();
+        assert!(LibSRaid::open(&pool.db_path).unwrap().worker.is_none());
     }
 
     #[test]
@@ -810,11 +817,9 @@ mod tests {
         assert!(pool.raid.burn_in().is_err());
         assert!(pool.raid.burn_in_check().is_err());
 
-        let opener =
-            pool.open_on_cancel(gate, |raid| raid.burn_in_check_status().unwrap().state);
         assert!(pool.raid.cancel_burn_in_check().unwrap());
-        opener.join().unwrap();
-        let status = pool.raid.burn_in_check_status().unwrap();
+        gate.open();
+        let status = finish_check(&pool.raid);
         assert_eq!(status.state, JobState::Cancelled);
         assert!(status.scanned_superblocks < NUM_SUPERBLOCKS);
 
