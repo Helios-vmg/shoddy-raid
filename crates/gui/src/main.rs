@@ -15,7 +15,8 @@
 //!     multiple files/directories into the browser window: a confirmation
 //!     dialog offers all-or-nothing or cancel before one atomic upload.
 //!   - Delete a file (DeleteFile)
-//!   - Scrub (dry-run toggle, live progress, cancel)
+//!   - Background jobs: scrub (dry-run toggle), burn-in and burn-in check, each
+//!     with live progress and cancel
 //!   - Admin tools: users/groups/permissions, reset password, change own password
 //!   - Daemon discovery via the daemon's UDP beacon (same mechanism the web UI
 //!     uses): a listener thread collects beacon offers and the login screen
@@ -27,6 +28,7 @@
 //!   - `app`: UI state and event handling
 //!   - `ui`: egui drawing code
 //!   - `client`: gRPC client wrapper (token attachment, upload streaming)
+//!   - `jobs`: the daemon's background jobs (scrub, burn-in, burn-in check)
 //!   - `beacon`: UDP daemon discovery
 //!   - `config`: persisted user settings (beacon port)
 
@@ -38,7 +40,10 @@ mod app;
 mod beacon;
 mod client;
 mod config;
+mod jobs;
 mod messages;
+#[cfg(test)]
+mod tests;
 mod ui;
 mod worker;
 

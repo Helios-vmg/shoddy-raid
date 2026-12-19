@@ -4,6 +4,7 @@
 //! std mpsc channels, polled each frame in the egui update loop. No async
 //! code runs inside egui callbacks.
 
+use crate::jobs::{Job, JobStatus};
 use daemon::pb;
 use std::path::PathBuf;
 
@@ -55,9 +56,10 @@ pub enum Command {
     DeleteFile { path: Vec<String> },
     /// Recursively deletes a directory and everything it contains from the pool.
     DeleteDirectory { path: Vec<String> },
-    Scrub { dry_run: bool },
-    ScrubStatus,
-    CancelScrub,
+    /// `dry_run` applies to scrubs only.
+    StartJob { job: Job, dry_run: bool },
+    JobStatus { job: Job },
+    CancelJob { job: Job },
     ListUsers,
     ListGroups,
     ListPermissions,
@@ -121,12 +123,12 @@ pub enum Event {
     DeleteFileErr { message: String },
     DeleteDirectoryOk { path: Vec<String> },
     DeleteDirectoryErr { message: String },
-    ScrubOk,
-    ScrubErr { message: String },
-    ScrubStatusOk { status: pb::ScrubStatusResponse },
-    ScrubStatusErr { message: String },
-    CancelScrubOk,
-    CancelScrubErr { message: String },
+    StartJobOk { job: Job },
+    StartJobErr { job: Job, message: String },
+    JobStatusOk { job: Job, status: JobStatus },
+    JobStatusErr { job: Job, message: String },
+    CancelJobOk { job: Job },
+    CancelJobErr { job: Job, message: String },
     ListUsersOk { users: Vec<pb::UserEntry> },
     ListUsersErr { message: String },
     ListGroupsOk { groups: Vec<pb::GroupEntry> },

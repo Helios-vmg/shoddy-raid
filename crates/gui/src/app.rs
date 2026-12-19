@@ -3,6 +3,7 @@
 
 use crate::beacon;
 use crate::config;
+use crate::jobs::{Job, JobInfo};
 use crate::messages::{Command, Event, UploadEntry};
 use daemon::pb;
 use std::path::PathBuf;
@@ -66,11 +67,8 @@ pub struct App {
     /// browser view (same dialog as directory deletes). Nothing is sent to
     /// the daemon until the user clicks Delete.
     pub pending_delete_file: Option<Vec<String>>,
-    // Scrub
-    pub scrub_status: Option<pb::ScrubStatusResponse>,
-    /// When to next request the scrub's status. `None` while there's no reason
-    /// to expect it to change, or while a request is in flight.
-    pub scrub_poll_at: Option<Instant>,
+    /// The daemon's background jobs.
+    pub jobs: [JobInfo; 3],
     // Admin
     pub users: Vec<pb::UserEntry>,
     pub groups: Vec<pb::GroupEntry>,
@@ -100,8 +98,8 @@ pub struct App {
     pub pending_ops: usize,
 }
 
-/// How often to request the status of a running scrub.
-const SCRUB_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often to request the status of a running job.
+const JOB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(PartialEq)]
 pub enum View {
@@ -208,8 +206,7 @@ impl App {
             pending_drop: None,
             pending_delete_dir: None,
             pending_delete_file: None,
-            scrub_status: None,
-            scrub_poll_at: None,
+            jobs: JobInfo::all(),
             users: Vec::new(),
             groups: Vec::new(),
             permissions: Vec::new(),
@@ -241,16 +238,28 @@ impl App {
         }
     }
 
-    /// Requests the scrub's status if it's time to. Returns how long to wait
-    /// until calling this again, if it's needed at all.
-    pub fn poll_scrub(&mut self) -> Option<Duration> {
-        let remaining = self.scrub_poll_at?.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            self.scrub_poll_at = None;
-            self.send(Command::ScrubStatus);
-            return None;
+    /// Requests the status of every job whose time has come. Returns how long to
+    /// wait until calling this again, if it's needed at all.
+    pub fn poll_jobs(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        for i in 0..self.jobs.len() {
+            if self.jobs[i].poll_at.is_some_and(|at| at <= now) {
+                self.jobs[i].poll_at = None;
+                self.send(Command::JobStatus { job: self.jobs[i].job });
+            }
         }
-        Some(remaining)
+        self.jobs.iter().filter_map(|j| j.poll_at).min().map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Has the status of every job requested as soon as possible.
+    pub fn refresh_jobs(&mut self) {
+        for info in &mut self.jobs {
+            info.poll_at = Some(Instant::now());
+        }
+    }
+
+    fn job_mut(&mut self, job: Job) -> &mut JobInfo {
+        self.jobs.iter_mut().find(|j| j.job == job).unwrap()
     }
 
     /// Restarts the beacon listener on `port` (stopping the previous thread)
@@ -323,8 +332,7 @@ impl App {
                 Event::LogoutOk => {
                     self.logged_in = false;
                     self.token.clear();
-                    self.scrub_status = None;
-                    self.scrub_poll_at = None;
+                    self.jobs = JobInfo::all();
                     self.view = View::Login;
                     self.status = "Logged out".to_string();
                 }
@@ -425,26 +433,37 @@ impl App {
                     self.send(Command::ListDir { path: self.current_path.clone() });
                 }
                 Event::DeleteDirectoryErr { message } => self.status = format!("Delete directory error: {}", message),
-                Event::ScrubOk => {
-                    self.status = "Scrub started".to_string();
-                    self.scrub_poll_at = Some(Instant::now());
+                Event::StartJobOk { job } => {
+                    self.status = format!("Started {}", job.name());
+                    self.job_mut(job).poll_at = Some(Instant::now());
                 }
-                Event::ScrubErr { message } => {
-                    self.status = format!("Scrub error: {}", message);
-                    // It may be because one is already running.
-                    self.scrub_poll_at = Some(Instant::now());
+                Event::StartJobErr { job, message } => {
+                    self.status = format!("Error starting {}: {}", job.name(), message);
+                    // Perhaps someone else has started one in the meantime.
+                    self.refresh_jobs();
                 }
-                Event::ScrubStatusOk { status } => {
-                    let active = matches!(status.state(), pb::JobState::Running | pb::JobState::Cancelling);
-                    self.scrub_poll_at = (active && self.logged_in).then(|| Instant::now() + SCRUB_POLL_INTERVAL);
-                    self.scrub_status = Some(status);
+                Event::JobStatusOk { job, status } => {
+                    // May be the answer to a request made before logging out.
+                    if self.logged_in {
+                        let poll_at = status.is_running().then(|| Instant::now() + JOB_POLL_INTERVAL);
+                        let info = self.job_mut(job);
+                        info.poll_at = poll_at;
+                        info.status = Some(status);
+                        info.status_error = None;
+                    }
                 }
-                Event::ScrubStatusErr { message } => self.status = format!("Scrub status error: {}", message),
-                Event::CancelScrubOk => {
-                    self.status = "Scrub cancelled".to_string();
-                    self.scrub_poll_at = Some(Instant::now());
+                Event::JobStatusErr { job, message } => {
+                    let info = self.job_mut(job);
+                    info.status = None;
+                    info.status_error = Some(message);
                 }
-                Event::CancelScrubErr { message } => self.status = format!("Cancel scrub error: {}", message),
+                Event::CancelJobOk { job } => {
+                    self.status = format!("Cancelling {}", job.name());
+                    self.job_mut(job).poll_at = Some(Instant::now());
+                }
+                Event::CancelJobErr { job, message } => {
+                    self.status = format!("Error cancelling {}: {}", job.name(), message);
+                }
                 Event::ListUsersOk { users } => self.users = users,
                 Event::ListUsersErr { message } => self.status = format!("List users error: {}", message),
                 Event::ListGroupsOk { groups } => self.groups = groups,

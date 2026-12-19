@@ -4,6 +4,7 @@
 
 use crate::app::{App, DownloadState, PendingDrop, View};
 use crate::config;
+use crate::jobs::Job;
 use crate::messages::{Command, UploadEntry};
 use daemon::pb;
 use eframe::egui;
@@ -31,7 +32,7 @@ impl eframe::App for GuiApp {
         // worker events; without further input nothing would trigger a redraw
         // until the mouse moves. Keep redrawing (~10 fps) while any command is
         // still in flight so results appear promptly.
-        if let Some(wait) = self.app.poll_scrub() {
+        if let Some(wait) = self.app.poll_jobs() {
             ui.ctx().request_repaint_after(wait);
         }
         if self.app.pending_ops > 0 {
@@ -70,7 +71,7 @@ impl eframe::App for GuiApp {
                     if ui.button("Admin tools").clicked() {
                         app.view = View::Admin;
                         // One may be running already, or have been run before.
-                        app.scrub_poll_at = Some(std::time::Instant::now());
+                        app.refresh_jobs();
                         app.send(Command::ListUsers);
                         app.send(Command::ListGroups);
                         app.send(Command::ListPermissions);
@@ -791,7 +792,69 @@ fn draw_admin(ui: &mut egui::Ui, app: &mut App) {
         });
 }
 
-fn draw_admin_body(ui: &mut egui::Ui, app: &mut App) {
+/// The controls, progress and outcome of one of the daemon's background jobs.
+fn draw_job(ui: &mut egui::Ui, app: &mut App, job: Job) {
+    // Only one job may be unfinished at a time.
+    let blocked = app.jobs.iter().any(|j| j.job != job && j.status.as_ref().is_some_and(|s| s.is_unfinished()));
+    let info = app.jobs.iter().find(|j| j.job == job).unwrap();
+    let status = info.status.clone();
+    let status_error = info.status_error.clone();
+    let state = status.as_ref().map(|s| s.state).unwrap_or_default();
+    let running = status.as_ref().is_some_and(|s| s.is_running());
+    let interrupted = state == pb::JobState::Interrupted;
+
+    ui.group(|ui| {
+        let (title, description) = match job {
+            Job::Scrub => ("Scrub", "Verifies every file, and repairs what can be repaired."),
+            Job::BurnIn => ("Burn-in", "Writes random data to all unused space. The pool is read-only meanwhile."),
+            Job::BurnInCheck => ("Burn-in check", "Reads the entire pool, and takes note of bad superblocks."),
+        };
+        ui.label(title);
+        ui.weak(description);
+        if job == Job::Scrub {
+            ui.add_enabled_ui(!running && !interrupted, |ui| {
+                ui.checkbox(&mut app.scrub_dry_run, "dry run");
+            });
+        }
+        ui.horizontal(|ui| {
+            let verb = if interrupted { "Resume" } else { "Start" };
+            let start = egui::Button::new(format!("{} {}", verb, job.name()));
+            if ui.add_enabled(!running && !blocked, start).clicked() {
+                let dry_run = match &status {
+                    Some(s) if interrupted => s.dry_run,
+                    _ => app.scrub_dry_run,
+                };
+                app.send(Command::StartJob { job, dry_run });
+            }
+            // An interrupted job can be cancelled too, instead of resumed.
+            let cancel = egui::Button::new(format!("Cancel {}", job.name()));
+            if ui.add_enabled(state == pb::JobState::Running || interrupted, cancel).clicked() {
+                app.send(Command::CancelJob { job });
+            }
+        });
+        if let Some(s) = status.filter(|s| s.state != pb::JobState::NotStarted) {
+            let dry_run = if s.dry_run { " (dry run)" } else { "" };
+            ui.label(format!("{}{}", s.state_name(), dry_run));
+            if s.is_unfinished() {
+                ui.add(egui::ProgressBar::new(s.progress()).text(format!(
+                    "{:.1}% ({} of {} superblocks)",
+                    s.progress() * 100.0,
+                    s.completed_superblocks,
+                    s.total_superblocks,
+                )));
+            }
+            ui.label(s.details);
+            if !s.error.is_empty() {
+                ui.label(format!("Error: {}", s.error));
+            }
+        }
+        if let Some(e) = status_error {
+            ui.label(format!("Status not available: {}", e));
+        }
+    });
+}
+
+pub(crate) fn draw_admin_body(ui: &mut egui::Ui, app: &mut App) {
     ui.heading("Admin tools");
 
     // Change own password
@@ -815,55 +878,10 @@ fn draw_admin_body(ui: &mut egui::Ui, app: &mut App) {
 
     ui.separator();
 
-    // Scrub
-    ui.group(|ui| {
-        ui.label("Scrub");
-        ui.checkbox(&mut app.scrub_dry_run, "dry run");
-        let state = app.scrub_status.as_ref().map(|s| s.state()).unwrap_or_default();
-        let active = matches!(state, pb::JobState::Running | pb::JobState::Cancelling);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!active, egui::Button::new("Run scrub")).clicked() {
-                app.send(Command::Scrub { dry_run: app.scrub_dry_run });
-            }
-            // An interrupted scrub can be cancelled too, instead of resumed.
-            let cancellable = matches!(state, pb::JobState::Running | pb::JobState::Interrupted);
-            if ui.add_enabled(cancellable, egui::Button::new("Cancel scrub")).clicked() {
-                app.send(Command::CancelScrub);
-            }
-        });
-        if let Some(s) = app.scrub_status.as_ref().filter(|_| state != pb::JobState::NotStarted) {
-            let progress = s.completed_superblocks as f32 / s.total_superblocks.max(1) as f32;
-            if active {
-                ui.add(egui::ProgressBar::new(progress.min(1.0)).show_percentage());
-            }
-            ui.label(format!(
-                "{}{}\nRepair{} files: {}\nRepair{} blocks: {}\nDamaged: {}\nFailed writes: {}\nBytes read: {}\nElapsed: {:.3}s",
-                match state {
-                    pb::JobState::NotStarted => "Not started",
-                    pb::JobState::Running => "Running",
-                    pb::JobState::Interrupted => "Interrupted",
-                    pb::JobState::Cancelling => "Cancelling",
-                    pb::JobState::Cancelled => "Cancelled",
-                    pb::JobState::Completed => "Completed",
-                    pb::JobState::Failed => "Failed",
-                },
-                if s.dry_run { " (dry run)" } else { "" },
-                if s.dry_run { "able" } else { "ed" },
-                s.repairable_or_repaired_files,
-                if s.dry_run { "able" } else { "ed" },
-                s.repairable_or_repaired_blocks,
-                s.damaged_files.join(", "),
-                s.write_errors,
-                s.raw_bytes_read,
-                s.elapsed_seconds,
-            ));
-            if !s.error.is_empty() {
-                ui.label(format!("Error: {}", s.error));
-            }
-        }
-    });
-
-    ui.separator();
+    for job in Job::ALL {
+        draw_job(ui, app, job);
+        ui.separator();
+    }
 
     // Create user / group
     ui.group(|ui| {

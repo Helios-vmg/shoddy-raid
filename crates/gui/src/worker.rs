@@ -364,42 +364,39 @@ pub fn spawn_worker(
                             }
                         }
                     }
-                    Command::Scrub { dry_run } => {
+                    Command::StartJob { job, dry_run } => {
                         let Some(c) = client.as_ref() else { continue };
                         let tok = token.clone().unwrap_or_default();
-                        let resp = c.pool().scrub(with_session(pb::ScrubRequest { dry_run }, &tok)).await;
-                        match resp {
-                            Ok(_) => {
-                                evt_tx.send(Event::ScrubOk).ok();
+                        match job.start(c, &tok, dry_run).await {
+                            Ok(()) => {
+                                evt_tx.send(Event::StartJobOk { job }).ok();
                             }
                             Err(e) => {
-                                evt_tx.send(Event::ScrubErr { message: e.message().to_string() }).ok();
+                                evt_tx.send(Event::StartJobErr { job, message: e.message().to_string() }).ok();
                             }
                         }
                     }
-                    Command::ScrubStatus => {
+                    Command::JobStatus { job } => {
                         let Some(c) = client.as_ref() else { continue };
                         let tok = token.clone().unwrap_or_default();
-                        let resp = c.pool().scrub_status(with_session(pb::ScrubStatusRequest {}, &tok)).await;
-                        match resp {
-                            Ok(r) => {
-                                evt_tx.send(Event::ScrubStatusOk { status: r.into_inner() }).ok();
+                        match job.status(c, &tok).await {
+                            Ok(status) => {
+                                evt_tx.send(Event::JobStatusOk { job, status }).ok();
                             }
                             Err(e) => {
-                                evt_tx.send(Event::ScrubStatusErr { message: e.message().to_string() }).ok();
+                                evt_tx.send(Event::JobStatusErr { job, message: e.message().to_string() }).ok();
                             }
                         }
                     }
-                    Command::CancelScrub => {
+                    Command::CancelJob { job } => {
                         let Some(c) = client.as_ref() else { continue };
                         let tok = token.clone().unwrap_or_default();
-                        let resp = c.pool().cancel_scrub(with_session(pb::CancelScrubRequest {}, &tok)).await;
-                        match resp {
-                            Ok(_) => {
-                                evt_tx.send(Event::CancelScrubOk).ok();
+                        match job.cancel(c, &tok).await {
+                            Ok(()) => {
+                                evt_tx.send(Event::CancelJobOk { job }).ok();
                             }
                             Err(e) => {
-                                evt_tx.send(Event::CancelScrubErr { message: e.message().to_string() }).ok();
+                                evt_tx.send(Event::CancelJobErr { job, message: e.message().to_string() }).ok();
                             }
                         }
                     }
