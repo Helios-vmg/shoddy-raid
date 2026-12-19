@@ -655,6 +655,71 @@ async fn background_jobs() -> Result<()> {
     Ok(())
 }
 
+/// Each background job has a permission granting its three RPCs, and another
+/// granting only its status. Neither grants anything on the other jobs.
+#[tokio::test]
+async fn background_job_permissions() -> Result<()> {
+    let env = setup().await;
+    let (mut pool, mut auth, root) = connect_and_auth(&env.endpoint).await?;
+    // Permission, the job it's for, and whether it grants only the status.
+    let permissions = [
+        ("PoolService/Scrub", 0, false),
+        ("PoolService/ScrubStatus", 0, true),
+        ("PoolService/BurnIn", 1, false),
+        ("PoolService/BurnInStatus", 1, true),
+        ("PoolService/BurnInCheck", 2, false),
+        ("PoolService/BurnInCheckStatus", 2, true),
+    ];
+    for (i, (permission, granted, status_only)) in permissions.into_iter().enumerate() {
+        let username = format!("user{i}");
+        let password = "password".to_string();
+        auth.create_user(with_session(pb::CreateUserRequest {
+            username: username.clone(),
+            password: password.clone(),
+        }, &root)).await?;
+        auth.set_user_permissions(with_session(pb::SetUserPermissionsRequest {
+            username: username.clone(),
+            permissions: permission.to_string(),
+        }, &root)).await?;
+        let token = auth.authenticate(pb::AuthenticateRequest { username, password }).await?.into_inner().token;
+
+        let results = [
+            [
+                pool.scrub(with_session(pb::ScrubRequest { dry_run: true }, &token)).await.map(drop),
+                pool.scrub_status(with_session(pb::ScrubStatusRequest {}, &token)).await.map(drop),
+                pool.cancel_scrub(with_session(pb::CancelScrubRequest {}, &token)).await.map(drop),
+            ],
+            [
+                pool.burn_in(with_session(pb::BurnInRequest {}, &token)).await.map(drop),
+                pool.burn_in_status(with_session(pb::BurnInStatusRequest {}, &token)).await.map(drop),
+                pool.cancel_burn_in(with_session(pb::CancelBurnInRequest {}, &token)).await.map(drop),
+            ],
+            [
+                pool.burn_in_check(with_session(pb::BurnInCheckRequest {}, &token)).await.map(drop),
+                pool.burn_in_check_status(with_session(pb::BurnInCheckStatusRequest {}, &token)).await.map(drop),
+                pool.cancel_burn_in_check(with_session(pb::CancelBurnInCheckRequest {}, &token)).await.map(drop),
+            ],
+        ];
+        for (job, results) in results.into_iter().enumerate() {
+            // In order: start, status, cancel.
+            for (rpc, result) in results.into_iter().enumerate() {
+                if job == granted && (rpc == 1 || !status_only) {
+                    result?;
+                } else {
+                    let status = result.expect_err("must not be permitted");
+                    assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
+                }
+            }
+        }
+
+        // The next user's job can't start until this one has stopped.
+        wait_for_job!(pool, &root, scrub_status, ScrubStatusRequest);
+        wait_for_job!(pool, &root, burn_in_status, BurnInStatusRequest);
+        wait_for_job!(pool, &root, burn_in_check_status, BurnInCheckStatusRequest);
+    }
+    Ok(())
+}
+
 /// Generates `count` files with sizes drawn from an exponential distribution
 /// over [min_size, max_size], each filled with deterministic pseudo-random
 /// data. Returns `(name, data)` pairs.

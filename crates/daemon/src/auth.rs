@@ -192,13 +192,12 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "AuthService/SetGroupsForUser",
     "AuthService/SetUserPermissions",
     "PoolService/AddFile",
+    // Each background job has a permission that grants starting it, querying its
+    // status, and cancelling it, and another that grants only the status.
     "PoolService/BurnIn",
     "PoolService/BurnInCheck",
     "PoolService/BurnInCheckStatus",
     "PoolService/BurnInStatus",
-    "PoolService/CancelBurnIn",
-    "PoolService/CancelBurnInCheck",
-    "PoolService/CancelScrub",
     "PoolService/CreateDirectory",
     "PoolService/DeleteDirectory",
     "PoolService/DeleteFile",
@@ -207,7 +206,7 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "PoolService/ListDirectory",
     "PoolService/ReadFile",
     "PoolService/ReadFileStatus",
-    "PoolService/Scrub",
+    "PoolService/Scrub", // Also a background job.
     "PoolService/ScrubStatus",
     "PoolService/SelectiveScrub",
     // Single permission gating the whole atomic upload session protocol

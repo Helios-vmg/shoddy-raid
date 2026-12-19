@@ -423,6 +423,12 @@ impl DaemonState {
     /// and logout:
     /// `self.require_permission(request.metadata(), "PoolService/Info").await?;`
     async fn require_permission(&self, metadata: &tonic::metadata::MetadataMap, rpc_name: &str) -> Result<(), Status> {
+        self.require_any_permission(metadata, &[rpc_name]).await
+    }
+
+    /// Like `require_permission`, but for RPCs that more than one permission
+    /// grants: having any of those named is enough.
+    async fn require_any_permission(&self, metadata: &tonic::metadata::MetadataMap, names: &[&str]) -> Result<(), Status> {
         let value = metadata
             .get("shoddyraid-session")
             .and_then(|v| v.to_str().ok())
@@ -434,10 +440,10 @@ impl DaemonState {
             Status::unauthenticated("Unknown or expired session token")
         })?;
 
-        if set.contains(auth::WILDCARD) || set.contains(rpc_name) {
+        if set.contains(auth::WILDCARD) || names.iter().any(|name| set.contains(*name)) {
             Ok(())
         } else {
-            Err(Status::permission_denied(format!("Missing permission {}", rpc_name)))
+            Err(Status::permission_denied(format!("Missing permission {}", names.join(" or "))))
         }
     }
 
@@ -898,7 +904,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::ScrubStatusRequest>,
     ) -> Result<Response<pb::ScrubStatusResponse>, Status> {
-        self.require_permission(request.metadata(), "PoolService/ScrubStatus").await?;
+        self.require_any_permission(request.metadata(), &["PoolService/Scrub", "PoolService/ScrubStatus"]).await?;
         let status = self.raid.lock().await
             .scrub_status()
             .map_err(|e| Status::internal(format!("Failed to get scrub status: {}", e)))?;
@@ -921,7 +927,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::CancelScrubRequest>,
     ) -> Result<Response<pb::CancelJobResponse>, Status> {
-        self.require_permission(request.metadata(), "PoolService/CancelScrub").await?;
+        self.require_permission(request.metadata(), "PoolService/Scrub").await?;
         let cancelled = self.raid.lock().await
             .cancel_scrub()
             .map_err(|e| Status::internal(format!("Failed to cancel scrub: {}", e)))?;
@@ -943,7 +949,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::BurnInStatusRequest>,
     ) -> Result<Response<pb::BurnInStatusResponse>, Status> {
-        self.require_permission(request.metadata(), "PoolService/BurnInStatus").await?;
+        self.require_any_permission(request.metadata(), &["PoolService/BurnIn", "PoolService/BurnInStatus"]).await?;
         let status = self.raid.lock().await
             .burn_in_status()
             .map_err(|e| Status::internal(format!("Failed to get burn-in status: {}", e)))?;
@@ -960,7 +966,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::CancelBurnInRequest>,
     ) -> Result<Response<pb::CancelJobResponse>, Status> {
-        self.require_permission(request.metadata(), "PoolService/CancelBurnIn").await?;
+        self.require_permission(request.metadata(), "PoolService/BurnIn").await?;
         let cancelled = self.raid.lock().await
             .cancel_burn_in()
             .map_err(|e| Status::internal(format!("Failed to cancel burn-in: {}", e)))?;
@@ -982,7 +988,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::BurnInCheckStatusRequest>,
     ) -> Result<Response<pb::BurnInCheckStatusResponse>, Status> {
-        self.require_permission(request.metadata(), "PoolService/BurnInCheckStatus").await?;
+        self.require_any_permission(request.metadata(), &["PoolService/BurnInCheck", "PoolService/BurnInCheckStatus"]).await?;
         let status = self.raid.lock().await
             .burn_in_check_status()
             .map_err(|e| Status::internal(format!("Failed to get burn-in check status: {}", e)))?;
@@ -1003,7 +1009,7 @@ impl PoolService for DaemonState {
         &self,
         request: Request<pb::CancelBurnInCheckRequest>,
     ) -> Result<Response<pb::CancelJobResponse>, Status> {
-        self.require_permission(request.metadata(), "PoolService/CancelBurnInCheck").await?;
+        self.require_permission(request.metadata(), "PoolService/BurnInCheck").await?;
         let cancelled = self.raid.lock().await
             .cancel_burn_in_check()
             .map_err(|e| Status::internal(format!("Failed to cancel burn-in check: {}", e)))?;

@@ -43,6 +43,10 @@ service PoolService {
   //
   // The Cancel* RPCs also return immediately. The job's state is
   // JOB_STATE_CANCELLING until it has actually stopped.
+  //
+  // The permission named after the RPC that starts a job grants all three of its
+  // RPCs, e.g. "PoolService/Scrub". The one named after its *Status RPC grants
+  // only that, e.g. "PoolService/ScrubStatus".
 
   // Verify the integrity of every file, repairing what can be repaired.
   rpc Scrub (ScrubRequest) returns (ScrubResponse);

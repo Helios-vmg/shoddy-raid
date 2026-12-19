@@ -170,9 +170,13 @@ The protocol is defined in `crates/daemon/proto/pool.proto` and
 
 Scrub, burn-in and burn-in check are background jobs. Only one can be active at a
 time; starting another fails with `FAILED_PRECONDITION`. A job interrupted by the
-daemon ending resumes when the daemon is next started. Starting, querying and
-cancelling are separate permissions, so e.g. a user may be allowed to follow a
-job's progress without being able to stop it.
+daemon ending resumes when the daemon is next started.
+
+Each job has two permissions. The one named after the job (`PoolService/Scrub`,
+`PoolService/BurnIn`, `PoolService/BurnInCheck`) grants starting, querying and
+cancelling it. The one named after its status RPC (`PoolService/ScrubStatus`,
+`PoolService/BurnInStatus`, `PoolService/BurnInCheckStatus`) grants only
+querying it. `*Status` RPCs thus accept either of the two.
 
 ### `AuthService`
 
