@@ -1,16 +1,24 @@
+mod burn_in;
 pub mod db;
 pub mod device;
 pub mod disk;
 mod file_ops;
 mod fs;
+mod job;
 mod pool;
 mod sys;
+#[cfg(test)]
+mod test_util;
+mod timed_io;
 mod utils;
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+pub use burn_in::{BurnInCheckStatus, BurnInStatus};
+pub use job::JobState;
 
 /// Pool geometry (disk count, min disk size) and derived sizing helpers.
 pub use pool::PoolGeometry;
@@ -100,6 +108,11 @@ pub struct LibSRaid {
     #[allow(dead_code)]
     db_path: PathBuf,
     conn: Connection,
+    /// The job thread started by this handle, if any. Dropping it stops the
+    /// thread without cancelling the job, which resumes on the next open.
+    worker: Option<job::Worker>,
+    /// Cloned into every device returned by `open_pool_disks`.
+    write_lease: std::sync::Arc<()>,
 }
 
 impl LibSRaid {
@@ -163,10 +176,13 @@ impl LibSRaid {
         Ok(Self {
             db_path: db_path.to_path_buf(),
             conn,
+            worker: None,
+            write_lease: Default::default(),
         })
     }
 
-    /// Opens an existing pool
+    /// Opens an existing pool. If a job (see [`JobState`]) was interrupted by
+    /// the end of the process running it, it is resumed in the background.
     pub fn open(db_path: &Path) -> Result<Self> {
         if !db_path.exists() {
             return Err(anyhow::anyhow!(
@@ -178,10 +194,18 @@ impl LibSRaid {
         let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open database at {:?}", db_path))?;
 
-        Ok(Self {
+        // Pools created before the state table was introduced don't have it.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS state(key text primary key, value)")
+            .context("Failed to create the state table")?;
+
+        let mut raid = Self {
             db_path: db_path.to_path_buf(),
             conn,
-        })
+            worker: None,
+            write_lease: Default::default(),
+        };
+        raid.resume_jobs().context("Failed to resume an interrupted job")?;
+        Ok(raid)
     }
 
     /// Sets the pool-wide `all_or_nothing` config value. When set (non-zero),
@@ -193,6 +217,7 @@ impl LibSRaid {
     /// time: "I just want the whole file or none of it." Default 0 (graceful
     /// degradation).
     pub fn add_file(&mut self, source: &Path, destination: &Path, force: bool, all_or_nothing: i64) -> Result<bool> {
+        self.ensure_writable()?;
         let path_components: Vec<&str> = destination
             .components()
             .filter_map(|c| c.as_os_str().to_str())
@@ -217,6 +242,7 @@ impl LibSRaid {
     /// Adds a directory to the pool
     /// `all_or_nothing` is the per-file configuration declared at add time.
     pub fn add_directory(&mut self, source: &Path, destination: &Path, force: bool, all_or_nothing: i64) -> Result<()> {
+        self.ensure_writable()?;
         let path_components: Vec<&str> = destination
             .components()
             .filter_map(|c| c.as_os_str().to_str())
@@ -234,6 +260,7 @@ impl LibSRaid {
     /// false if it already existed as a directory. Errors if the path exists
     /// as a file.
     pub fn create_directory(&mut self, destination: &Path) -> Result<bool> {
+        self.ensure_writable()?;
         let path_components: Vec<&str> = destination
             .components()
             .filter_map(|c| c.as_os_str().to_str())
@@ -253,6 +280,7 @@ impl LibSRaid {
     /// their slice of the shared container (freeing it only when its last member
     /// is deleted). Returns `Ok(())` if the path does not exist.
     pub fn delete_file(&mut self, destination: &Path) -> Result<()> {
+        self.ensure_writable()?;
         let path_components: Vec<&str> = destination
             .components()
             .filter_map(|c| c.as_os_str().to_str())
@@ -270,6 +298,7 @@ impl LibSRaid {
     /// a single atomic transaction. Returns `Ok(())` if the path does not exist;
     /// errors if the path exists as a file rather than a directory.
     pub fn delete_directory(&mut self, destination: &Path) -> Result<()> {
+        self.ensure_writable()?;
         let path_components: Vec<&str> = destination
             .components()
             .filter_map(|c| c.as_os_str().to_str())
@@ -328,6 +357,7 @@ impl LibSRaid {
     /// reserved superblocks as chunks arrive. The data is padded to the
     /// logical superblock size; the read path takes the first `needed` bytes.
     pub fn write_superblock(&mut self, superblock_id: u64, data: Vec<u8>) -> Result<()> {
+        self.ensure_writable()?;
         let geom = db::get_geometry(&self.db_path)?;
         let mut disk_files = db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)?;
         crate::disk::write_superblock_to_disks(superblock_id, data, &geom, &mut disk_files)?;
@@ -341,8 +371,22 @@ impl LibSRaid {
     /// `LibSRaid::write_superblock` (which re-queries the DB and re-opens
     /// every disk on each call). The returned handles are plain file-backed
     /// devices; drop them when done.
+    ///
+    /// Fails during a burn-in, since the handles are writable. Conversely, a
+    /// burn-in cannot start while any of them is open, so keep them until the
+    /// superblocks written through them have been committed to the database.
     pub fn open_pool_disks(&mut self) -> Result<Vec<device::BoxDevice>> {
-        db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)
+        self.ensure_writable()?;
+        let disks = db::open_disks_from_diskinfo(&db::get_disks(&self.db_path)?)?;
+        Ok(disks
+            .into_iter()
+            .map(|inner| {
+                Box::new(device::LeasedDevice {
+                    inner,
+                    _lease: self.write_lease.clone(),
+                }) as device::BoxDevice
+            })
+            .collect())
     }
 
     /// Returns the IDs of the superblocks assigned to a file, in file order.
@@ -698,6 +742,9 @@ impl LibSRaid {
 
     /// Scrubs the pool and verifies data integrity
     pub fn scrub(&mut self, dry_run: bool) -> Result<ScrubResult> {
+        if !dry_run {
+            self.ensure_writable()?;
+        }
         let start_time = Instant::now();
 
         let tx = self
@@ -935,8 +982,9 @@ fn relocate_one_superblock(
         (old_id as i64,),
     )?;
 
-    // No free space: leave it in place for a later read to retry.
-    if db::count_free_superblocks_with_tx(&tx)? < 1 {
+    // No free space, or the pool is read-only because it's being burnt in:
+    // leave it in place for a later read to retry.
+    if burn_in::ensure_inactive(&tx).is_err() || db::count_free_superblocks_with_tx(&tx)? < 1 {
         tx.commit()?;
         return Ok(false);
     }

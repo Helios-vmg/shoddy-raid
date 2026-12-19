@@ -17,7 +17,7 @@ use anyhow::Result;
 /// superblock, instead of re-opening the disks per call.
 pub fn write_superblock_to_disks(
     superblock_id: u64,
-    mut data: Vec<u8>,
+    data: Vec<u8>,
     geom: &PoolGeometry,
     disk_files: &mut [Box<dyn Device>],
 ) -> Result<()> {
@@ -30,6 +30,21 @@ pub fn write_superblock_to_disks(
         ));
     }
 
+    // One large write per disk is what keeps this safe under parallel
+    // superblock writers (no interleaved seeks on shared disks) and meshes
+    // with full-disk encryption, which sees each block as one IO unit.
+    let base_offset = superblock_id * BLOCK_SIZE;
+    for (disk, block) in disk_files.iter_mut().zip(encode_superblock(data, geom)) {
+        disk.write(base_offset, &block)?;
+    }
+
+    Ok(())
+}
+
+/// Encodes a logical superblock into the physical block of each disk (data
+/// disks in order, parity last), hash sections included. Short data is padded
+/// with zeros up to the logical superblock size.
+pub(crate) fn encode_superblock(mut data: Vec<u8>, geom: &PoolGeometry) -> Vec<Vec<u8>> {
     // Calculate logical superblock size using PoolGeometry. Pad the tail with
     // zeros so that the logical stream is exactly the original bytes followed by
     // zero padding; this keeps the read path (which takes the first `needed`
@@ -76,13 +91,9 @@ pub fn write_superblock_to_disks(
 
     // Assemble each disk's full block — the 128 data subblocks followed by
     // the hash section (32-byte BLAKE3 per subblock) — into ONE contiguous
-    // buffer of exactly BLOCK_SIZE bytes, and issue a SINGLE write per disk.
-    // One large write per disk is what keeps this safe under parallel
-    // superblock writers (no interleaved seeks on shared disks) and meshes
-    // with full-disk encryption, which sees each block as one IO unit.
-    let base_offset = superblock_id * BLOCK_SIZE;
-
-    for (disk_idx, subblocks) in disk_data.iter().enumerate() {
+    // buffer of exactly BLOCK_SIZE bytes.
+    let mut blocks = Vec::with_capacity(disk_data.len());
+    for subblocks in &disk_data {
         let mut block_buf: Vec<u8> = Vec::with_capacity(BLOCK_SIZE as usize);
         for subblock in subblocks {
             block_buf.extend_from_slice(subblock);
@@ -92,8 +103,8 @@ pub fn write_superblock_to_disks(
             block_buf.extend_from_slice(hash.as_bytes());
         }
         debug_assert_eq!(block_buf.len(), BLOCK_SIZE as usize);
-        disk_files[disk_idx].write(base_offset, &block_buf)?;
+        blocks.push(block_buf);
     }
 
-    Ok(())
+    blocks
 }

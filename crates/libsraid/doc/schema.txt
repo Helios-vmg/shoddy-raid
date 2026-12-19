@@ -12,6 +12,11 @@ create table config(
 	value
 );
 
+create table state(
+	key text primary key,
+	value
+);
+
 create table superblocks(
 	id integer primary key,
 	physical_file_id integer,

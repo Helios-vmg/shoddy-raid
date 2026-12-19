@@ -540,6 +540,43 @@ async fn check_out_of_order_rejected(pool: &mut PoolServiceClient<Channel>, toke
     Ok(())
 }
 
+/// While the pool is being burnt in, every write request must be rejected with
+/// FailedPrecondition; reads keep working, and so does everything afterwards.
+#[tokio::test]
+async fn writes_are_rejected_during_burn_in() -> Result<()> {
+    let env = setup().await;
+    let (mut pool, _auth, token) = connect_and_auth(&env.endpoint).await?;
+    let data = vec![0x11u8; 1_500_000];
+    assert!(upload_one(&mut pool, &token, &["file.bin"], data.clone()).await?.committed);
+
+    // Marks the pool as being burnt in, as another process would.
+    let db = rusqlite::Connection::open(&env.pool_db)?;
+    db.execute("INSERT INTO state (key, value) VALUES ('burn_in_state', 'running')", [])?;
+
+    let path = |name: &str| vec![name.to_string()];
+    let rejections = [
+        pool.add_file(with_session(pb::AddFileRequest {
+            source_path: "/nonexistent".to_string(),
+            path_components: path("other.bin"),
+            ..Default::default()
+        }, &token)).await.map(drop),
+        pool.create_directory(with_session(pb::CreateDirectoryRequest { path_components: path("dir") }, &token)).await.map(drop),
+        pool.delete_file(with_session(pb::DeleteFileRequest { path_components: path("file.bin") }, &token)).await.map(drop),
+        pool.delete_directory(with_session(pb::DeleteDirectoryRequest { path_components: path("dir") }, &token)).await.map(drop),
+        pool.scrub(with_session(pb::ScrubRequest { dry_run: false }, &token)).await.map(drop),
+    ];
+    for (i, result) in rejections.into_iter().enumerate() {
+        let status = result.expect_err("write request must be rejected");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "request {i}: {status}");
+    }
+    assert!(upload_one(&mut pool, &token, &["other.bin"], data.clone()).await.is_err());
+    assert!(read_back(&mut pool, &token, &["file.bin"], data.len()).await?);
+
+    db.execute("UPDATE state SET value = 'completed' WHERE key = 'burn_in_state'", [])?;
+    assert!(upload_one(&mut pool, &token, &["other.bin"], data).await?.committed);
+    Ok(())
+}
+
 #[tokio::test]
 async fn upload_e2e_all_checks() -> Result<()> {
     let env = setup().await;

@@ -449,6 +449,14 @@ impl DaemonState {
     }
 }
 
+/// Rejects a write request while the pool is being burnt in. The library
+/// enforces this too; checking up front gives clients a status they can tell
+/// apart from actual failures, before any work is done.
+fn require_writable(raid: &LibSRaid) -> Result<(), Status> {
+    raid.ensure_writable()
+        .map_err(|e| Status::failed_precondition(e.to_string()))
+}
+
 /// Joins path components into a single PathBuf (e.g. ["a", "b", "c"] -> "a/b/c").
 fn path_from_components(components: &[&str]) -> std::path::PathBuf {
     components.join("/").into()
@@ -744,6 +752,7 @@ impl PoolService for DaemonState {
         let dst_path = path_from_components(&path_components);
 
         let mut raid = self.raid.lock().await;
+        require_writable(&raid)?;
         let replaced = raid
             .add_file(&source_path, &dst_path, req.force, req.all_or_nothing)
             .map_err(|e| Status::internal(format!("Failed to add file to pool: {}", e)))?;
@@ -766,6 +775,7 @@ impl PoolService for DaemonState {
         let dst_path = path_from_components(&path_components);
 
         let mut raid = self.raid.lock().await;
+        require_writable(&raid)?;
         match raid.create_directory(&dst_path) {
             Ok(created) => Ok(Response::new(pb::CreateDirectoryResponse { created })),
             Err(e) => {
@@ -807,6 +817,7 @@ impl PoolService for DaemonState {
 
         // Look up the file ID in the DB, then delete it.
         let mut raid = self.raid.lock().await;
+        require_writable(&raid)?;
         let tx = raid
             .conn()
             .transaction()
@@ -849,6 +860,7 @@ impl PoolService for DaemonState {
         // LibSRaid method, so it is atomic: either every entry under the
         // directory is removed or none of them are.
         let mut raid = self.raid.lock().await;
+        require_writable(&raid)?;
         match raid.delete_directory(&path_from_components(&path_components)) {
             Ok(()) => Ok(Response::new(pb::DeleteDirectoryResponse {})),
             Err(e) => Err(Status::internal(format!("Failed to delete directory in pool: {}", e))),
@@ -862,6 +874,9 @@ impl PoolService for DaemonState {
         self.require_permission(request.metadata(), "PoolService/Scrub").await?;
         let req = request.into_inner();
         let mut raid = self.raid.lock().await;
+        if !req.dry_run {
+            require_writable(&raid)?;
+        }
         let result = raid
             .scrub(req.dry_run)
             .map_err(|e| Status::internal(format!("Failed to scrub pool: {}", e)))?;
@@ -1000,6 +1015,7 @@ impl PoolService for DaemonState {
         // path/superblock checks and registration are atomic with respect to
         // other BeginUpload calls and legacy add operations.
         let mut raid = self.raid.lock().await;
+        require_writable(&raid)?;
         let mut uploads = self.uploads.write().await;
 
         // Read the pool geometry (logical superblock size) for sizing.
@@ -1179,6 +1195,14 @@ impl PoolService for DaemonState {
             return Err(Status::invalid_argument("WriteUploadFile message carried no chunks"));
         }
         let session_id = first.chunks[0].session_id.clone();
+
+        // The session's open disks keep this process from starting a burn-in,
+        // but not another one.
+        let writable = require_writable(&*self.raid.lock().await);
+        if let Err(status) = writable {
+            self.release_session(&session_id).await;
+            return Err(status);
+        }
 
         // Snapshot the session's entry metadata (file_size, superblock_ids),
         // geometry, pre-opened disks and shared container state. The disks are
@@ -1437,6 +1461,10 @@ impl PoolService for DaemonState {
 
         // Commit the whole upload in a single DB transaction.
         let mut raid = self.raid.lock().await;
+        if let Err(status) = require_writable(&raid) {
+            self.release_session(&session_id).await;
+            return Err(status);
+        }
         let (finalized_hashes, has_virtual, container_hash, container_sb_ids) = {
             let uploads = self.uploads.read().await;
             let s = uploads.sessions.get(&session_id).unwrap();

@@ -439,6 +439,12 @@ impl VDisk {
     pub fn size(&self) -> u64 {
         BLOCK_SIZE64 * self.block_count
     }
+
+    /// Flushes everything written so far to the backing storage.
+    pub fn sync(&mut self) -> Result<()> {
+        self.file.sync_data()?;
+        Ok(())
+    }
 }
 
 /// A stream wrapper around VDisk that tracks position

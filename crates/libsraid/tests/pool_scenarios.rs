@@ -965,3 +965,39 @@ fn streaming_read_reallocates_damaged_superblock_inline() {
     assert!(again.whole_file_hash_match);
     assert_eq!(again.reallocated_superblocks, 0, "no damage should remain after inline repair");
 }
+
+/// A burn-in followed by a check on a pool of vdisks, with files added before
+/// the burn-in and while the check is running.
+#[test]
+fn burn_in_and_check_leave_files_intact() {
+    use libsraid::JobState;
+
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let before = vec![(dir.path().join("b.bin"), "before".to_string(), 30, 2_000_000u64)];
+    let during = vec![(dir.path().join("d.bin"), "during".to_string(), 31, 2_000_000u64)];
+    for (src, _dst, seed, size) in before.iter().chain(&during) {
+        generate_file(src, *seed, *size);
+    }
+
+    fn wait(state: impl Fn() -> JobState) {
+        while state() == JobState::Running {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(state(), JobState::Completed);
+    }
+
+    let (mut raid, _db_path, _disks) = create_pool(dir.path());
+    add_files(&mut raid, &before);
+    raid.burn_in().expect("failed to start burn-in");
+    wait(|| raid.burn_in_status().unwrap().state);
+
+    raid.burn_in_check().expect("failed to start check");
+    add_files(&mut raid, &during);
+    wait(|| raid.burn_in_check_status().unwrap().state);
+    let status = raid.burn_in_check_status().unwrap();
+    assert_eq!(status.scanned_superblocks, status.total_superblocks);
+    assert_eq!(status.degraded_superblocks + status.unreadable_superblocks, 0);
+
+    verify_all_files(&mut raid, &before);
+    verify_all_files(&mut raid, &during);
+}

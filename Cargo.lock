@@ -2570,6 +2570,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "hex",
+ "libc",
  "rand",
  "rusqlite",
  "tempfile",

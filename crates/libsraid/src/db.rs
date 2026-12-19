@@ -15,7 +15,7 @@ const BLOCK_SIZE: u64 = 516 * 1024; // 516 KiB
 /// allocation: it no longer counts as free space. The counter is a property of
 /// the slot, so freeing the slot (releasing its file) does NOT reset it — new
 /// data must not be written onto a sector with a history of read failures.
-const MAX_READ_ERRORS: i64 = 5;
+pub(crate) const MAX_READ_ERRORS: i64 = 5;
 
 #[allow(dead_code)]
 pub struct DiskInfo {
@@ -27,9 +27,19 @@ pub struct DiskInfo {
     pub block_size: i64,
 }
 
+/// Fails if the pool is being burnt in, during which it is read-only. Every
+/// function in this module that allocates superblocks or changes the file tree
+/// calls this, so callers that bypass `LibSRaid` and work on transactions
+/// directly are covered too. Burn-in state is kept in the database, so this
+/// also holds across processes.
+pub fn ensure_writable_with_tx(tx: &Transaction) -> Result<()> {
+    crate::burn_in::ensure_inactive(tx)
+}
+
 /// Returns the IDs of free superblocks without modifying the database.
 /// Returns an error if there are not enough free superblocks available.
 pub fn get_free_superblocks_with_tx(tx: &Transaction, required: i64) -> Result<Vec<u64>> {
+    ensure_writable_with_tx(tx)?;
     // Get the IDs of free superblocks
     let mut superblock_ids = Vec::with_capacity(required as usize);
     let mut stmt =
@@ -65,6 +75,7 @@ pub fn get_free_superblocks_except_with_tx(
     required: i64,
     excluded: &HashSet<u64>,
 ) -> Result<Vec<u64>> {
+    ensure_writable_with_tx(tx)?;
     let mut superblock_ids = Vec::with_capacity(required as usize);
     let mut stmt = tx.prepare(
         "SELECT id FROM superblocks WHERE physical_file_id IS NULL AND read_errors < ?1 ORDER BY read_errors ASC, id ASC",
@@ -336,6 +347,7 @@ fn assign_superblocks(
 
 /// Creates intermediate directories in the filesystem and returns the parent ID.
 pub fn ensure_path(tx: &rusqlite::Transaction, path: &[&str]) -> Result<i64> {
+    ensure_writable_with_tx(tx)?;
     // Get the root directory ID
     let root_id: i64 = tx.query_row("SELECT root FROM fs_root", [], |row| row.get(0))?;
 
@@ -550,6 +562,7 @@ fn delete_physical_file_with_tx(
 /// LAST virtual file referencing it. No data on disk is ever deleted — freeing
 /// a container merely marks its superblocks as available for reuse.
 pub fn delete_virtual_file_with_tx(tx: &Transaction, fs_id: i64) -> Result<()> {
+    ensure_writable_with_tx(tx)?;
     let (vf_id, container_pf_id): (i64, i64) = tx.query_row(
         "SELECT vf.id, vf.physical_file_id \
          FROM fs f JOIN virtual_files vf ON vf.id = f.file_id WHERE f.id = ?1",
@@ -587,6 +600,7 @@ pub fn delete_virtual_file_with_tx(tx: &Transaction, fs_id: i64) -> Result<()> {
 /// their slice and free the shared container only when it becomes empty (see
 /// [`delete_virtual_file_with_tx`]).
 pub fn delete_file_with_tx(tx: &Transaction, file_id: i64) -> Result<()> {
+    ensure_writable_with_tx(tx)?;
     let (is_virtual, physical_file_id): (i64, Option<i64>) = tx.query_row(
         "SELECT is_virtual, file_id FROM fs WHERE id = ?1",
         (file_id,),
@@ -655,6 +669,7 @@ pub fn get_directory_id_with_tx(
 /// subdirectories are processed depth-first so children are always deleted
 /// before their parent, after which the directory's own row is removed.
 pub fn delete_directory_with_tx(tx: &Transaction, dir_id: i64) -> Result<()> {
+    ensure_writable_with_tx(tx)?;
     let children: Vec<(i64, i64)> = {
         let mut stmt = tx.prepare("SELECT id, is_dir FROM fs WHERE parent = ?1")?;
         stmt.query_map((dir_id,), |row| Ok((row.get(0)?, row.get(1)?)))?
